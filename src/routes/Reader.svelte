@@ -35,6 +35,8 @@
   let fontSize = $state(1.2);
   let fontFamily = $state('serif'); // 'serif' | 'sans'
   let readingTheme = $state('light'); // 'light' | 'sepia' | 'dark'
+  let lineSpacing = $state('normal'); // 'tight' | 'normal' | 'airy'
+  const LINE_HEIGHT = { tight: 1.55, normal: 1.7, airy: 1.95 };
   let selected = $state(null); // { word, key }
   let phraseSelection = $state(''); // the text shown in SelectionPanel, once the user taps "Çevir"
   let selFab = $state(null); // { text, x, y } — the floating "Çevir" button for an active text selection
@@ -85,11 +87,13 @@
       for (const [k, v] of await loadTermMap(book.languageId)) terms.set(k, v);
       allNotes = await notesForBook(bookId);
 
-      const [fs, ff, rt] = await Promise.all([
+      const [fs, ff, rt, ls] = await Promise.all([
         db.settings.get('fontSize'),
         db.settings.get('readerFont'),
-        db.settings.get('readingTheme')
+        db.settings.get('readingTheme'),
+        db.settings.get('lineSpacing')
       ]);
+      if (ls && LINE_HEIGHT[ls.value]) lineSpacing = ls.value;
       if (fs) fontSize = fs.value;
       if (ff) fontFamily = ff.value;
       if (rt) readingTheme = rt.value;
@@ -223,6 +227,11 @@
   async function setFontFamily(value) {
     fontFamily = value;
     await db.settings.put({ key: 'readerFont', value });
+  }
+
+  async function setLineSpacing(value) {
+    lineSpacing = value;
+    await db.settings.put({ key: 'lineSpacing', value });
   }
 
   async function setTheme(value) {
@@ -359,7 +368,7 @@
 
       <article
         bind:this={articleEl}
-        style="font-size: {fontSize}rem; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}"
+        style="font-size: {fontSize}rem; line-height: {LINE_HEIGHT[lineSpacing]}; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}"
         dir={language?.rightToLeft ? 'rtl' : 'auto'}
         lang={language?.code || undefined}
       >
@@ -550,6 +559,14 @@
           </div>
         </div>
         <div class="group">
+          <span class="muted small">Satır aralığı</span>
+          <div class="row">
+            <button class:on={lineSpacing === 'tight'} onclick={() => setLineSpacing('tight')}>Sıkı</button>
+            <button class:on={lineSpacing === 'normal'} onclick={() => setLineSpacing('normal')}>Normal</button>
+            <button class:on={lineSpacing === 'airy'} onclick={() => setLineSpacing('airy')}>Ferah</button>
+          </div>
+        </div>
+        <div class="group">
           <span class="muted small">Renk teması</span>
           <div class="row themes">
             <button class="theme-swatch light" class:on={readingTheme === 'light'} onclick={() => setTheme('light')}
@@ -680,9 +697,15 @@
   }
   article {
     flex: 1;
-    padding: 1rem 1.25rem 2rem;
-    line-height: 1.75;
+    width: 100%;
+    max-width: 36em; /* keeps lines near 60-70 characters however large the text is */
+    margin: 0 auto;
+    padding: 1.25rem 1.25rem 2.5rem;
+    line-height: 1.7;
     overflow-wrap: break-word;
+    hyphens: auto;
+    text-rendering: optimizeLegibility;
+    font-kerning: normal;
   }
   article h2 {
     font-size: 1.3em;
@@ -924,6 +947,9 @@
   .group {
     display: grid;
     gap: 0.4rem;
+  }
+  .appearance .row button {
+    flex: 1;
   }
   .themes button {
     flex: 1;
