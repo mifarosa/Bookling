@@ -6,7 +6,6 @@
     deleteNote,
     forgetTerm,
     loadTermMap,
-    markUnknownAsKnown,
     normalizeTerm,
     notesForBook,
     saveNote,
@@ -68,11 +67,7 @@
     })
   );
 
-  const pageWords = $derived(
-    blocks.filter((b) => b.kind !== 'image').flatMap((b) => b.tokens.filter((t) => t.isWord).map((t) => t.key))
-  );
   const progressPct = $derived(book ? Math.round(((pageIndex + 1) / book.pageCount) * 100) : 0);
-  const unknownCount = $derived(new Set(pageWords.filter((k) => !terms.has(k))).size);
   const isLastPage = $derived(book ? pageIndex >= book.pageCount - 1 : true);
   const chapters = $derived(book?.chapters?.length > 1 ? book.chapters : []);
   const currentChapterTitle = $derived(
@@ -135,12 +130,7 @@
     }
   }
 
-  async function markRestKnown() {
-    const unknown = pageWords.filter((k) => !terms.has(k));
-    if (unknown.length) {
-      await markUnknownAsKnown(language.id, unknown);
-      for (const [k, v] of await loadTermMap(language.id)) if (!terms.has(k)) terms.set(k, v);
-    }
+  async function nextPage() {
     if (isLastPage) await finishBook();
     else await goTo(pageIndex + 1);
   }
@@ -433,23 +423,13 @@
       <footer>
         <div class="counter muted" aria-live="polite">
           Sayfa {pageIndex + 1} / {book.pageCount}
-          {#if unknownCount}· <strong class="new">{unknownCount} yeni kelime</strong>{/if}
         </div>
         <div class="nav">
           <button class="step" onclick={() => goTo(pageIndex - 1)} disabled={pageIndex === 0} aria-label="Önceki sayfa" title="Önceki sayfa (←)"
             >←</button
           >
-          {#if !isLastPage}
-            <button class="step" onclick={() => goTo(pageIndex + 1)} aria-label="Sonraki sayfa (kelimeleri işaretlemeden)" title="Kelimeleri işaretlemeden sonraki sayfa (→)"
-              >→</button
-            >
-          {/if}
-          <button
-            class="primary go"
-            onclick={markRestKnown}
-            title="Bu sayfada işaretlemediğin tüm kelimeler “biliyorum” olarak kaydedilir"
-          >
-            {isLastPage ? '✓ Bitir' : '✓ Bildim, devam et'}
+          <button class="primary go" onclick={nextPage} title={isLastPage ? 'Kitabı bitir' : 'Sonraki sayfa (→)'}>
+            {isLastPage ? '✓ Kitabı bitir' : 'Sonraki sayfa →'}
           </button>
         </div>
       </footer>
@@ -812,10 +792,6 @@
   .counter {
     text-align: center;
     font-size: 0.85rem;
-  }
-  .counter .new {
-    color: var(--accent);
-    font-weight: 600;
   }
   .nav {
     display: flex;
