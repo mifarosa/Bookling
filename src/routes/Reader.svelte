@@ -15,6 +15,7 @@
     STATUS
   } from '../lib/db.js';
   import { tokenize } from '../lib/tokenize.js';
+  import { buildSections, sectionOf } from '../lib/sections.js';
   import { createReadingTimer, formatDuration } from '../lib/habits.js';
   import { reportDoneIfMet } from '../lib/reminder.js';
   import { navigate } from '../lib/router.svelte.js';
@@ -25,50 +26,77 @@
   let { bookId } = $props();
 
   const SANS_STACK = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+  const LINE_HEIGHT = { tight: 1.55, normal: 1.7, airy: 1.95 };
+  const SIDE_PADDING = 20; // px kept free on each side of the text on narrow screens
+  const MAX_LINE_EM = 36; // keeps lines near 60-70 characters on wide screens
 
   let book = $state(null);
   let language = $state(null);
-  let pageIndex = $state(0);
-  let paragraphs = $state([]);
   let error = $state('');
   let fontSize = $state(1.2);
   let fontFamily = $state('serif'); // 'serif' | 'sans'
   let readingTheme = $state('light'); // 'light' | 'sepia' | 'dark'
   let lineSpacing = $state('normal'); // 'tight' | 'normal' | 'airy'
-  const LINE_HEIGHT = { tight: 1.55, normal: 1.7, airy: 1.95 };
+
+  // Pagination: stored chunks are grouped into sections, a section is flowed into CSS columns, and
+  // each column is exactly one screen. `sub` is the screen shown, `subCount` how many there are.
+  let sections = $state([]);
+  let secIndex = $state(0);
+  let sectionPages = $state([]); // [{ index, paragraphs }] for the current section
+  let sub = $state(0);
+  let subCount = $state(1);
+  let step = $state(0); // px between the starts of two screens
+  let col = $state({ w: 0, h: 0, pad: 0, gap: 0 }); // column box, set by layout() and applied through the style attribute
+  let shiftY = $state(0); // lifts the text above the bottom panel so the tapped word stays visible
+  let pageIndex = $state(0); // stored chunk holding the first visible paragraph (library / sync position)
+  let viewportEl;
+  let pagesEl;
+  let resizeObserver;
+  let loading = false;
+  let touch = null;
+
   let selected = $state(null); // { word, key }
   let phraseSelection = $state(''); // the text shown in SelectionPanel, once the user taps "Çevir"
-  let selFab = $state(null); // { text, x, y } — the floating "Çevir" button for an active text selection
-  let articleEl;
+  let selFab = $state(null); // { text, x, y, bottom } — floating "Çevir" button for an active text selection
   let selectionTimer;
-  let focusedPara = $state(null);
-  let noteEditingPara = $state(null);
+  let focused = $state(null); // { pi, bi } paragraph whose actions are open
+  let noteEditing = $state(false);
   let noteDraft = $state('');
   let showToc = $state(false);
   let showNotes = $state(false);
   let showAppearance = $state(false);
-  let finished = $state(null); // { seconds, learned, pages } once the last page is done
+  let finished = $state(null); // { seconds, learned, words } once the last page is done
   let timer = null;
   const terms = new SvelteMap();
-  const notes = new SvelteMap(); // paragraphIndex -> note row, for the current page
   let allNotes = $state([]);
 
   const code = $derived(language?.code || undefined);
+  const rtl = $derived(!!language?.rightToLeft);
+  const sign = $derived(rtl ? 1 : -1);
 
-  const blocks = $derived(
-    paragraphs.map((p) => {
-      if (p && typeof p === 'object' && p.image) return { kind: 'image', src: p.src, alt: p.alt };
-      const heading = typeof p === 'string' && p.startsWith('# ');
-      const text = heading ? p.slice(2) : p;
-      return {
-        kind: heading ? 'heading' : 'text',
-        tokens: tokenize(text, code).map((t) => (t.isWord ? { ...t, key: normalizeTerm(t.text, code) } : t))
-      };
-    })
-  );
+  function makeBlock(pi, bi, p) {
+    const base = { pi, bi, id: `p${pi}-${bi}` };
+    if (p && typeof p === 'object' && p.image) return { ...base, kind: 'image', src: p.src, alt: p.alt };
+    const heading = typeof p === 'string' && p.startsWith('# ');
+    const text = heading ? p.slice(2) : p;
+    return {
+      ...base,
+      kind: heading ? 'heading' : 'text',
+      tokens: tokenize(text, code).map((t) => (t.isWord ? { ...t, key: normalizeTerm(t.text, code) } : t))
+    };
+  }
 
-  const progressPct = $derived(book ? Math.round(((pageIndex + 1) / book.pageCount) * 100) : 0);
-  const isLastPage = $derived(book ? pageIndex >= book.pageCount - 1 : true);
+  const blocks = $derived(sectionPages.flatMap((pg) => pg.paragraphs.map((p, bi) => makeBlock(pg.index, bi, p))));
+  const noteMap = $derived(new Map(allNotes.map((n) => [`${n.pageIndex}:${n.paragraphIndex}`, n])));
+
+  const isLast = $derived(sections.length > 0 && secIndex >= sections.length - 1 && sub >= subCount - 1);
+  const isFirst = $derived(secIndex === 0 && sub === 0);
+  const progressPct = $derived.by(() => {
+    const sec = sections[secIndex];
+    if (!book || !sec) return 0;
+    const done = sec.start + (sec.end - sec.start + 1) * ((sub + 1) / subCount);
+    return Math.min(100, Math.round((done / book.pageCount) * 100));
+  });
   const chapters = $derived(book?.chapters?.length > 1 ? book.chapters : []);
   const currentChapterTitle = $derived(
     chapters.length ? [...chapters].reverse().find((c) => c.page <= pageIndex)?.title : ''
@@ -93,11 +121,21 @@
       if (ff) fontFamily = ff.value;
       if (rt) readingTheme = rt.value;
 
+      sections = buildSections(book);
       timer = createReadingTimer(bookId, { onFlush: reportDoneIfMet });
       timer.start();
 
-      const anchor = book.resumeAnchor;
-      await goTo(book.currentPage ?? 0, { paragraph: anchor?.page === book.currentPage ? anchor.paragraph : undefined });
+      await tick(); // the reader markup (and its bound elements) exists once `book` is set
+      resizeObserver = new ResizeObserver(() => {
+        if (blocks.length) relayout();
+      });
+      resizeObserver.observe(viewportEl);
+
+      const page = book.currentPage ?? 0;
+      const va = book.viewAnchor?.page === page ? book.viewAnchor : null;
+      const ra = book.resumeAnchor?.page === page ? book.resumeAnchor : null;
+      await openAt(page, (va ?? ra)?.paragraph, va ? { sub: va.sub, count: va.count } : undefined);
+      document.fonts?.ready?.then(() => relayout());
     } catch (e) {
       error = e.message || String(e);
     }
@@ -105,34 +143,168 @@
 
   onDestroy(() => {
     timer?.stop();
+    resizeObserver?.disconnect();
+    clearTimeout(selectionTimer);
   });
 
-  async function goTo(index, { paragraph } = {}) {
-    const i = Math.max(0, Math.min(index, book.pageCount - 1));
-    if (timer && i === pageIndex + 1) timer.pageTurned(); // only natural forward turns count for pace
-    const page = await db.pages.where({ bookId, index: i }).first();
-    paragraphs = page?.paragraphs ?? [];
-    pageIndex = i;
+  // ---- layout -------------------------------------------------------------------------------
+
+  /** Sizes the column box to the viewport so that one column == one screen, and counts the screens.
+   *  The sizes go through `col` into the element's style attribute: Svelte rewrites that whole
+   *  attribute on every update, so setting element.style by hand would be wiped. */
+  async function layout() {
+    if (!viewportEl || !pagesEl) return;
+    const V = viewportEl.clientWidth;
+    const fontPx = parseFloat(getComputedStyle(pagesEl).fontSize) || 18;
+    const W = Math.max(120, Math.min(V - SIDE_PADDING * 2, fontPx * MAX_LINE_EM));
+    const pad = (V - W) / 2;
+    col = { w: W, h: Math.max(80, viewportEl.clientHeight - 32), pad, gap: pad * 2 };
+    step = V;
+    await tick();
+    subCount = Math.max(1, Math.round((pagesEl.scrollWidth + col.gap) / V));
+  }
+
+  function offsetX(rect, base) {
+    return rtl ? base.right - rect.right : rect.left - base.left;
+  }
+
+  /** The screen on which element `el` starts. */
+  function screenOf(el) {
+    const rect = el.getClientRects()[0];
+    if (!rect) return 0;
+    const x = offsetX(rect, pagesEl.getBoundingClientRect());
+    return Math.max(0, Math.min(subCount - 1, Math.floor((x + 2) / step)));
+  }
+
+  /** First paragraph with any part on the current screen: { pi, bi } (stored chunk, paragraph index). */
+  function firstVisible() {
+    if (!pagesEl) return null;
+    const base = pagesEl.getBoundingClientRect();
+    for (const el of pagesEl.querySelectorAll('[data-pi]')) {
+      for (const r of el.getClientRects()) {
+        const x = offsetX(r, base);
+        if (x >= sub * step - 2 && x < (sub + 1) * step - 2) {
+          return { pi: Number(el.dataset.pi), bi: Number(el.dataset.bi) };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** First paragraph that begins on the current screen; used as the anchor across a re-flow so the
+   *  reader never drifts back to where a continuing paragraph started. */
+  function firstStarting() {
+    if (!pagesEl) return null;
+    const base = pagesEl.getBoundingClientRect();
+    for (const el of pagesEl.querySelectorAll('[data-pi]')) {
+      const r = el.getClientRects()[0];
+      if (!r) continue;
+      const x = offsetX(r, base);
+      if (x >= sub * step - 2 && x < (sub + 1) * step - 2) {
+        return { pi: Number(el.dataset.pi), bi: Number(el.dataset.bi) };
+      }
+    }
+    return firstVisible();
+  }
+
+  const blockEl = (a) => pagesEl?.querySelector(`#p${a.pi}-${a.bi}`);
+
+  /** Resize / rotation / late font load. Does nothing unless the layout really changed, so repeated
+   *  notifications (e.g. a phone's address bar sliding away) can never move the reader. */
+  async function relayout() {
+    if (!pagesEl || !blocks.length) return;
+    captureAnchor();
+    await applyReflow({ onlyIfChanged: true });
+  }
+
+  // ---- position ------------------------------------------------------------------------------
+
+  function syncPosition() {
+    const first = firstVisible();
+    if (!first) return;
+    if (first.pi === pageIndex + 1) timer?.pageTurned(); // natural forward progress, for the pace estimate
+    pageIndex = first.pi;
+    db.books.update(bookId, {
+      currentPage: first.pi,
+      // paragraph = how to find the spot again if the layout changed; sub/count = exact screen if it didn't
+      viewAnchor: { page: first.pi, paragraph: first.bi, sub, count: subCount },
+      lastOpenedAt: Date.now()
+    });
+  }
+
+  function closeOverlays() {
     selected = null;
     phraseSelection = '';
     selFab = null;
-    focusedPara = null;
-    noteEditingPara = null;
-    notes.clear();
-    for (const n of allNotes) if (n.pageIndex === i) notes.set(n.paragraphIndex, n);
-    await db.books.update(bookId, { currentPage: i, lastOpenedAt: Date.now() });
+    focused = null;
+    shiftY = 0;
+  }
 
-    await tick();
-    if (paragraph != null) {
-      document.getElementById('p' + paragraph)?.scrollIntoView({ block: 'start' });
-    } else {
-      window.scrollTo(0, 0);
+  async function loadSection(idx, target) {
+    if (loading) return;
+    loading = true;
+    try {
+      const sec = sections[idx];
+      const rows = await db.pages
+        .where('[bookId+index]')
+        .between([bookId, sec.start], [bookId, sec.end], true, true)
+        .toArray();
+      sectionPages = rows.map((r) => ({ index: r.index, paragraphs: r.paragraphs }));
+      secIndex = idx;
+      closeOverlays();
+      await tick();
+      await layout();
+      if (target === 'end') sub = subCount - 1;
+      else if (target?.count === subCount && target.sub != null && target.sub < subCount) sub = target.sub;
+      else if (target) {
+        const sel = target.paragraph != null ? `#p${target.page}-${target.paragraph}` : `[data-pi="${target.page}"]`;
+        const el = pagesEl.querySelector(sel) ?? pagesEl.querySelector(`[data-pi="${target.page}"]`);
+        sub = el ? screenOf(el) : 0;
+      } else sub = 0;
+      markNav();
+      syncPosition();
+    } finally {
+      loading = false;
     }
   }
 
-  async function nextPage() {
-    if (isLastPage) await finishBook();
-    else await goTo(pageIndex + 1);
+  /** Jumps to a stored chunk (and optionally a paragraph in it). */
+  async function openAt(page, paragraph, exact) {
+    const p = Math.max(0, Math.min(page, book.pageCount - 1));
+    const idx = sectionOf(sections, p);
+    if (idx === secIndex && sectionPages.length) {
+      const sel = paragraph != null ? `#p${p}-${paragraph}` : `[data-pi="${p}"]`;
+      const el = pagesEl.querySelector(sel) ?? pagesEl.querySelector(`[data-pi="${p}"]`);
+      if (el) {
+        closeOverlays();
+        sub = screenOf(el);
+        markNav();
+        syncPosition();
+        return;
+      }
+    }
+    await loadSection(idx, { page: p, paragraph, ...exact });
+  }
+
+  async function nextScreen() {
+    if (loading) return;
+    if (sub < subCount - 1) {
+      closeOverlays();
+      sub++;
+      markNav();
+      syncPosition();
+    } else if (secIndex < sections.length - 1) await loadSection(secIndex + 1);
+    else await finishBook();
+  }
+
+  async function prevScreen() {
+    if (loading) return;
+    if (sub > 0) {
+      closeOverlays();
+      sub--;
+      markNav();
+      syncPosition();
+    } else if (secIndex > 0) await loadSection(secIndex - 1, 'end');
   }
 
   async function finishBook() {
@@ -145,8 +317,10 @@
       .equals(book.languageId)
       .filter((t) => t.createdAt >= book.createdAt && t.status >= 1 && t.status <= 5)
       .count();
-    finished = { seconds: fresh?.readSeconds ?? 0, learned, pages: book.pageCount };
+    finished = { seconds: fresh?.readSeconds ?? 0, learned, words: book.wordCount ?? 0 };
   }
+
+  // ---- taps, swipes, selection ---------------------------------------------------------------
 
   /** True while the user has an actual (non-collapsed) text selection — the tail end of a drag-select,
    *  as opposed to a plain tap, which collapses any prior selection before its click fires. */
@@ -155,11 +329,58 @@
     return !!(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
   }
 
+  /** Lifts the text so a word whose bottom edge is at `bottom` (unshifted) clears the bottom panel. */
+  function clearPanel(bottom) {
+    if (window.innerWidth >= 900) {
+      shiftY = 0;
+      return;
+    }
+    const panelTop = window.innerHeight * 0.4; // the panel is 60vh tall on phones
+    shiftY = bottom > panelTop - 12 ? Math.ceil(bottom - (panelTop - 12)) : 0;
+  }
+
   function select(token, e) {
     e?.stopPropagation();
     if (hasActiveSelection()) return; // this click is the tail of a sentence drag-select, not a tap
+    const rect = e?.currentTarget?.getBoundingClientRect?.();
     phraseSelection = '';
+    focused = null;
     selected = { word: token.text, key: token.key };
+    if (rect) clearPanel(rect.bottom + shiftY);
+  }
+
+  function onViewportClick(e) {
+    if (hasActiveSelection() || e.target.closest('.para-bar')) return;
+    const r = viewportEl.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width;
+    const edge = 0.22;
+    if (x < edge) (rtl ? nextScreen() : prevScreen());
+    else if (x > 1 - edge) (rtl ? prevScreen() : nextScreen());
+    else {
+      const el = e.target.closest('[data-pi]');
+      if (!el) return;
+      const pi = Number(el.dataset.pi);
+      const bi = Number(el.dataset.bi);
+      selected = null;
+      phraseSelection = '';
+      shiftY = 0;
+      focused = focused?.pi === pi && focused?.bi === bi ? null : { pi, bi };
+    }
+  }
+
+  function onTouchStart(e) {
+    touch = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+  }
+
+  function onTouchEnd(e) {
+    if (!touch) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touch.x;
+    const dy = t.clientY - touch.y;
+    touch = null;
+    if (hasActiveSelection() || Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (dx < 0) (rtl ? prevScreen() : nextScreen());
+    else rtl ? nextScreen() : prevScreen();
   }
 
   /** Debounced selectionchange handler: shows a floating "Çevir" button near a sentence/phrase
@@ -168,12 +389,12 @@
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(() => {
       const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || !articleEl) {
+      if (!sel || sel.isCollapsed || !pagesEl) {
         selFab = null;
         return;
       }
       const text = sel.toString().trim();
-      if (!text || !articleEl.contains(sel.anchorNode) || !articleEl.contains(sel.focusNode)) {
+      if (!text || !pagesEl.contains(sel.anchorNode) || !pagesEl.contains(sel.focusNode)) {
         selFab = null;
         return;
       }
@@ -185,7 +406,8 @@
       selFab = {
         text,
         x: Math.min(Math.max(rect.left + rect.width / 2, 70), window.innerWidth - 70),
-        y: Math.max(rect.top - 44, 8)
+        y: Math.max(rect.top - 44, 8),
+        bottom: rect.bottom + shiftY
       };
     }, 150);
   }
@@ -193,6 +415,7 @@
   function openSelectionTranslate() {
     if (!selFab) return;
     phraseSelection = selFab.text;
+    clearPanel(selFab.bottom);
     selected = null;
     selFab = null;
     window.getSelection()?.removeAllRanges();
@@ -209,19 +432,62 @@
     terms.delete(selected.key);
   }
 
+  $effect(() => {
+    if (!selected && !phraseSelection) shiftY = 0;
+  });
+
+  // ---- appearance ----------------------------------------------------------------------------
+
+  // Appearance changes re-flow the text. The paragraph to stay on is captured once, before the first
+  // of a burst of changes (e.g. tapping A+ three times), never from a half-updated layout.
+  let pendingAnchor = null;
+  let reflowsInFlight = 0;
+  let layoutBefore = null;
+  // The paragraph the reader was last at *by their own navigation*. Re-flows go back to it every time
+  // instead of re-reading the (already shifted) screen, so repeated font changes can't drift the position.
+  let navAnchor = null;
+  const markNav = () => (navAnchor = firstStarting());
+  function captureAnchor() {
+    reflowsInFlight++;
+    if (reflowsInFlight === 1) {
+      pendingAnchor = navAnchor ?? firstStarting();
+      layoutBefore = { w: col.w, h: col.h, step, count: subCount };
+    }
+  }
+
+  async function applyReflow({ onlyIfChanged = false } = {}) {
+    await tick();
+    await layout();
+    if (--reflowsInFlight > 0) return; // a newer change is still coming; the last one restores the position
+    const anchor = pendingAnchor;
+    pendingAnchor = null;
+    if (onlyIfChanged && layoutBefore && layoutBefore.w === col.w && layoutBefore.h === col.h && layoutBefore.step === step && layoutBefore.count === subCount) {
+      return;
+    }
+    const el = anchor && blockEl(anchor);
+    sub = Math.min(el ? screenOf(el) : sub, subCount - 1);
+    syncPosition();
+  }
+
   async function setFont(delta) {
+    captureAnchor();
     fontSize = Math.round(Math.max(0.8, Math.min(2.4, fontSize + delta)) * 10) / 10;
     await db.settings.put({ key: 'fontSize', value: fontSize });
+    await applyReflow();
   }
 
   async function setFontFamily(value) {
+    captureAnchor();
     fontFamily = value;
     await db.settings.put({ key: 'readerFont', value });
+    await applyReflow();
   }
 
   async function setLineSpacing(value) {
+    captureAnchor();
     lineSpacing = value;
     await db.settings.put({ key: 'lineSpacing', value });
+    await applyReflow();
   }
 
   async function setTheme(value) {
@@ -233,70 +499,73 @@
     return terms.get(key)?.status ?? STATUS.UNKNOWN;
   }
 
-  function toggleFocus(bi) {
-    if (hasActiveSelection()) return; // don't open paragraph actions at the tail of a drag-select
-    focusedPara = focusedPara === bi ? null : bi;
-    noteEditingPara = null;
-  }
+  // ---- bookmarks and notes -------------------------------------------------------------------
 
-  async function toggleBookmark(bi, e) {
-    e.stopPropagation();
-    const isCurrent = book.resumeAnchor?.page === pageIndex && book.resumeAnchor?.paragraph === bi;
-    if (isCurrent) {
+  const focusedBlock = $derived(focused ? blocks.find((b) => b.pi === focused.pi && b.bi === focused.bi) : null);
+  const focusedNote = $derived(focused ? noteMap.get(`${focused.pi}:${focused.bi}`) : null);
+  const focusedBookmarked = $derived(
+    !!focused && book?.resumeAnchor?.page === focused.pi && book?.resumeAnchor?.paragraph === focused.bi
+  );
+
+  async function toggleBookmark() {
+    if (!focused) return;
+    if (focusedBookmarked) {
       await clearResumeAnchor(bookId);
       book.resumeAnchor = null;
     } else {
-      await setResumeAnchor(bookId, pageIndex, bi);
-      book.resumeAnchor = { page: pageIndex, paragraph: bi };
+      await setResumeAnchor(bookId, focused.pi, focused.bi);
+      book.resumeAnchor = { page: focused.pi, paragraph: focused.bi };
     }
+    focused = null;
   }
 
-  function excerptOf(bi) {
-    const b = blocks[bi];
-    if (!b || b.kind === 'image') return '[görsel]';
-    return b.tokens
+  function excerptOf(block) {
+    if (!block || block.kind === 'image') return '[görsel]';
+    return block.tokens
       .map((t) => t.text)
       .join('')
       .slice(0, 140);
   }
 
-  function openNote(bi, e) {
-    e?.stopPropagation();
-    noteEditingPara = bi;
-    noteDraft = notes.get(bi)?.text ?? '';
+  function openNote() {
+    noteDraft = focusedNote?.text ?? '';
+    noteEditing = true;
   }
 
-  async function saveNoteDraft(bi) {
+  async function saveNoteDraft() {
+    const { pi, bi } = focused;
     const text = noteDraft.trim();
     if (!text) {
-      await removeNote(bi);
+      await removeNote();
       return;
     }
-    const row = await saveNote(bookId, pageIndex, bi, excerptOf(bi), text);
-    notes.set(bi, row);
-    allNotes = [...allNotes.filter((n) => !(n.pageIndex === pageIndex && n.paragraphIndex === bi)), row];
-    noteEditingPara = null;
+    const row = await saveNote(bookId, pi, bi, excerptOf(focusedBlock), text);
+    allNotes = [...allNotes.filter((n) => !(n.pageIndex === pi && n.paragraphIndex === bi)), row];
+    noteEditing = false;
+    focused = null;
   }
 
-  async function removeNote(bi) {
-    const row = notes.get(bi);
+  async function removeNote() {
+    const row = focusedNote;
     if (row) {
       await deleteNote(row.id);
-      notes.delete(bi);
       allNotes = allNotes.filter((n) => n.id !== row.id);
     }
-    noteEditingPara = null;
+    noteEditing = false;
+    focused = null;
   }
 
   async function jumpToNote(note) {
     showNotes = false;
-    await goTo(note.pageIndex, { paragraph: note.paragraphIndex });
+    await openAt(note.pageIndex, note.paragraphIndex);
   }
 
   function jumpToChapter(chapter) {
     showToc = false;
-    goTo(chapter.page);
+    openAt(chapter.page);
   }
+
+  // ---- keyboard ------------------------------------------------------------------------------
 
   const KEY_STATUS = { 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, w: STATUS.WELL_KNOWN, i: STATUS.IGNORED };
 
@@ -319,14 +588,14 @@
       if (e.key === 'Escape') phraseSelection = '';
       return;
     }
-    if (showToc || showNotes || showAppearance || finished) return; // Sheet handles its own Escape
-    if (e.key === 'ArrowRight' && !isLastPage) goTo(pageIndex + 1);
-    else if (e.key === 'ArrowLeft' && pageIndex > 0) goTo(pageIndex - 1);
-    else if (e.key === 'Escape') focusedPara = null;
+    if (showToc || showNotes || showAppearance || noteEditing || finished) return; // Sheet handles its own Escape
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') rtl ? prevScreen() : nextScreen();
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') rtl ? nextScreen() : prevScreen();
+    else if (e.key === 'Escape') focused = null;
   }
 </script>
 
-<svelte:window onkeydown={onKey} onscroll={() => (selFab = null)} />
+<svelte:window onkeydown={onKey} />
 <svelte:document onselectionchange={onSelectionChange} />
 
 {#if error}
@@ -356,80 +625,77 @@
         </div>
       </header>
 
-      <article
-        bind:this={articleEl}
-        style="font-size: {fontSize}rem; line-height: {LINE_HEIGHT[lineSpacing]}; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}"
-        dir={language?.rightToLeft ? 'rtl' : 'auto'}
-        lang={language?.code || undefined}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div
+        class="viewport"
+        bind:this={viewportEl}
+        dir={rtl ? 'rtl' : 'auto'}
+        onclick={onViewportClick}
+        ontouchstart={onTouchStart}
+        ontouchend={onTouchEnd}
       >
-        {#each blocks as block, bi}
-          {@const bookmarked = book.resumeAnchor?.page === pageIndex && book.resumeAnchor?.paragraph === bi}
-          {@const hasNote = notes.has(bi)}
-          <div
-            id={'p' + bi}
-            class="para"
-            class:bookmarked
-            class:has-note={hasNote}
-            class:focused={focusedPara === bi}
-            role="button"
-            tabindex="-1"
-            onclick={() => toggleFocus(bi)}
-            onkeydown={(e) => e.key === 'Enter' && toggleFocus(bi)}
-          >
-            {#if block.kind === 'image'}
-              <figure class="img-block">
-                <img src={block.src} alt={block.alt} loading="lazy" />
-              </figure>
-            {:else}
-              <svelte:element this={block.kind === 'heading' ? 'h2' : 'p'}>
-                {#each block.tokens as t}
-                  {#if t.isWord}<span
-                      class="w"
-                      class:sel={selected?.key === t.key}
-                      data-s={statusOf(t.key)}
-                      role="button"
-                      tabindex="-1"
-                      onclick={(e) => select(t, e)}
-                      onkeydown={(e) => e.key === 'Enter' && select(t, e)}>{t.text}</span
-                    >{:else}{t.text}{/if}
-                {/each}
-              </svelte:element>
-            {/if}
+        <article
+          class="pages"
+          bind:this={pagesEl}
+          style="font-size: {fontSize}rem; line-height: {LINE_HEIGHT[lineSpacing]}; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}; transform: translate({sign * sub * step}px, {-shiftY}px);{col.w ? ` width: ${col.w}px; height: ${col.h}px; margin-inline-start: ${col.pad}px; column-width: ${col.w}px; column-gap: ${col.gap}px; --col-h: ${col.h}px;` : ''}"
+          dir={rtl ? 'rtl' : 'auto'}
+          lang={language?.code || undefined}
+        >
+          {#each blocks as block (block.id)}
+            {@const bookmarked = book.resumeAnchor?.page === block.pi && book.resumeAnchor?.paragraph === block.bi}
+            <div
+              id={block.id}
+              class="para"
+              data-pi={block.pi}
+              data-bi={block.bi}
+              class:bookmarked
+              class:has-note={noteMap.has(`${block.pi}:${block.bi}`)}
+              class:focused={focused?.pi === block.pi && focused?.bi === block.bi}
+            >
+              {#if block.kind === 'image'}
+                <figure class="img-block">
+                  <img src={block.src} alt={block.alt} />
+                </figure>
+              {:else}
+                <svelte:element this={block.kind === 'heading' ? 'h2' : 'p'}>
+                  {#each block.tokens as t}
+                    {#if t.isWord}<span
+                        class="w"
+                        class:sel={selected?.key === t.key}
+                        data-s={statusOf(t.key)}
+                        role="button"
+                        tabindex="-1"
+                        onclick={(e) => select(t, e)}
+                        onkeydown={(e) => e.key === 'Enter' && select(t, e)}>{t.text}</span
+                      >{:else}{t.text}{/if}
+                  {/each}
+                </svelte:element>
+              {/if}
+            </div>
+          {/each}
+        </article>
 
-            {#if focusedPara === bi}
-              <div class="para-actions" onclick={(e) => e.stopPropagation()} role="toolbar" aria-label="Paragraf işlemleri">
-                {#if noteEditingPara === bi}
-                  <textarea bind:value={noteDraft} rows="2" placeholder="Bu bölümle ilgili notun…" autofocus
-                  ></textarea>
-                  <div class="row">
-                    <button class="primary" onclick={() => saveNoteDraft(bi)}>Kaydet</button>
-                    {#if notes.has(bi)}<button class="danger" onclick={() => removeNote(bi)}>Notu sil</button>{/if}
-                    <button onclick={() => (noteEditingPara = null)}>Vazgeç</button>
-                  </div>
-                {:else}
-                  <button class:on={bookmarked} onclick={(e) => toggleBookmark(bi, e)}>
-                    📍 {bookmarked ? 'Kaldığın yer' : 'Kaldığın yeri işaretle'}
-                  </button>
-                  <button class:on={hasNote} onclick={(e) => openNote(bi, e)}>
-                    📝 {hasNote ? 'Notu düzenle' : 'Not ekle'}
-                  </button>
-                {/if}
-              </div>
-            {/if}
+        {#if focused && !noteEditing}
+          <div class="para-bar" role="toolbar" aria-label="Paragraf işlemleri">
+            <button class:on={focusedBookmarked} onclick={toggleBookmark}>
+              📍 {focusedBookmarked ? 'İşareti kaldır' : 'Kaldığım yer'}
+            </button>
+            <button class:on={!!focusedNote} onclick={openNote}>📝 {focusedNote ? 'Notu düzenle' : 'Not ekle'}</button>
+            <button class="ghost" onclick={() => (focused = null)} aria-label="Kapat">✕</button>
           </div>
-        {/each}
-      </article>
+        {/if}
+      </div>
 
       <footer>
-        <div class="counter muted" aria-live="polite">
-          Sayfa {pageIndex + 1} / {book.pageCount}
+        <div class="counter muted" aria-live="polite" title="Bölümdeki sayfa · kitabın tamamındaki ilerleme">
+          Sayfa {sub + 1}/{subCount} · %{progressPct}
         </div>
         <div class="nav">
-          <button class="step" onclick={() => goTo(pageIndex - 1)} disabled={pageIndex === 0} aria-label="Önceki sayfa" title="Önceki sayfa (←)"
+          <button class="step" onclick={prevScreen} disabled={isFirst} aria-label="Önceki sayfa" title="Önceki sayfa (←)"
             >←</button
           >
-          <button class="primary go" onclick={nextPage} title={isLastPage ? 'Kitabı bitir' : 'Sonraki sayfa (→)'}>
-            {isLastPage ? '✓ Kitabı bitir' : 'Sonraki sayfa →'}
+          <button class="primary go" onclick={nextScreen} title={isLast ? 'Kitabı bitir' : 'Sonraki sayfa (→)'}>
+            {isLast ? '✓ Kitabı bitir' : 'Sonraki sayfa →'}
           </button>
         </div>
       </footer>
@@ -463,12 +729,26 @@
     </button>
   {/if}
 
+  {#if noteEditing}
+    <Sheet title={focusedNote ? 'Notu düzenle' : 'Not ekle'} onclose={() => (noteEditing = false)}>
+      <div class="note-form">
+        {#if focusedBlock}<p class="excerpt muted">{excerptOf(focusedBlock)}</p>{/if}
+        <textarea bind:value={noteDraft} rows="4" placeholder="Bu bölümle ilgili notun…"></textarea>
+        <div class="row">
+          <button class="primary" onclick={saveNoteDraft}>Kaydet</button>
+          {#if focusedNote}<button class="danger" onclick={removeNote}>Notu sil</button>{/if}
+          <button onclick={() => (noteEditing = false)}>Vazgeç</button>
+        </div>
+      </div>
+    </Sheet>
+  {/if}
+
   {#if finished}
     <Sheet title="Kitabı bitirdin! 🎉" onclose={() => navigate('/')}>
       <div class="finish">
         <p class="finish-title"><strong>{book.title}</strong></p>
         <ul class="finish-stats">
-          <li><strong>{finished.pages}</strong><span>sayfa</span></li>
+          {#if finished.words}<li><strong>{finished.words.toLocaleString('tr-TR')}</strong><span>kelime</span></li>{/if}
           {#if finished.seconds >= 60}<li><strong>{formatDuration(finished.seconds)}</strong><span>okuma süresi</span></li>{/if}
           <li><strong>{finished.learned}</strong><span>öğrenmeye aldığın kelime</span></li>
         </ul>
@@ -489,7 +769,6 @@
             <li>
               <button class="list-row" class:active={c.page === pageIndex} onclick={() => jumpToChapter(c)}>
                 <span>{c.title}</span>
-                <span class="muted">s. {c.page + 1}</span>
               </button>
             </li>
           {/each}
@@ -504,12 +783,11 @@
     <Sheet title="Notlarım" onclose={() => (showNotes = false)}>
       {#if allNotes.length}
         <ul class="list">
-          {#each [...allNotes].sort((a, b) => a.pageIndex - b.pageIndex) as n (n.id)}
+          {#each [...allNotes].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex) as n (n.id)}
             <li>
               <button class="list-row note-row" onclick={() => jumpToNote(n)}>
                 <span class="excerpt muted">{n.excerpt}</span>
                 <span class="note-text">{n.text}</span>
-                <span class="muted small">s. {n.pageIndex + 1}</span>
               </button>
             </li>
           {/each}
@@ -569,8 +847,9 @@
   .reader {
     display: grid;
     grid-template-columns: 1fr;
-    min-height: 100vh;
-    min-height: 100dvh;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
     background: var(--bg);
     color: var(--text);
   }
@@ -597,6 +876,8 @@
     flex-direction: column;
     max-width: 760px;
     width: 100%;
+    height: 100%;
+    min-height: 0;
     margin: 0 auto;
   }
   header {
@@ -675,35 +956,43 @@
     color: var(--accent);
     font-weight: 700;
   }
-  article {
+  /* One screen = one CSS column. The viewport clips everything but the current column; the
+     column box itself is sized in script (layout()) so a column is exactly one screen wide. */
+  .viewport {
+    position: relative;
     flex: 1;
-    width: 100%;
-    max-width: 36em; /* keeps lines near 60-70 characters however large the text is */
-    margin: 0 auto;
-    padding: 1.25rem 1.25rem 2.5rem;
-    line-height: 1.7;
+    min-height: 0;
+    overflow: hidden;
+    padding: 1rem 0;
+    touch-action: pan-y pinch-zoom;
+  }
+  .pages {
+    position: relative;
+    column-fill: auto;
     overflow-wrap: break-word;
     hyphens: auto;
     text-rendering: optimizeLegibility;
     font-kerning: normal;
+    transition: transform 0.22s ease;
+    will-change: transform;
   }
-  article h2 {
+  .pages h2 {
     font-size: 1.3em;
     line-height: 1.4;
-    margin: 1.6em 0 0.8em;
+    margin: 0 0 0.8em;
+    break-after: avoid;
   }
   .para {
     position: relative;
-    border-radius: 8px;
-    margin: 0 -0.5rem;
-    padding: 0 0.5rem;
-    scroll-margin-top: 4.2rem;
+    border-radius: 6px;
+  }
+  .para + .para h2 {
+    margin-top: 1.2em;
   }
   .para p {
     margin: 0;
     text-indent: 1.4em;
   }
-  h2 + .para p,
   .para:first-child p {
     text-indent: 0;
   }
@@ -713,7 +1002,7 @@
   .para.bookmarked::before {
     content: '';
     position: absolute;
-    left: -0.55rem;
+    left: -0.7rem;
     top: 0.35em;
     bottom: 0.35em;
     width: 3px;
@@ -732,26 +1021,46 @@
     margin: 1.2em 0;
     text-align: center;
   }
+  .img-block {
+    break-inside: avoid;
+  }
   .img-block img {
     max-width: 100%;
-    max-height: 70vh;
+    max-height: calc(var(--col-h, 70vh) - 2rem);
+    object-fit: contain;
     border-radius: 8px;
   }
-  .para-actions {
+  .para-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 0.75rem;
+    transform: translateX(-50%);
+    z-index: 4;
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-    padding: 0.5rem 0 0.9rem;
+    gap: 0.35rem;
+    padding: 0.4rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 0.18);
     font-family: var(--ui-font);
     font-size: 0.85rem;
+    white-space: nowrap;
   }
-  .para-actions textarea {
+  .para-bar button.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .note-form {
+    display: grid;
+    gap: 0.75rem;
+  }
+  .note-form textarea {
     width: 100%;
     resize: vertical;
   }
-  .para-actions button.on {
-    border-color: var(--accent);
-    color: var(--accent);
+  .note-form .excerpt {
+    margin: 0;
   }
   /* Plain reading text: no status markings on the words themselves — tap one to see/set its status. */
   .w {
@@ -819,13 +1128,7 @@
     overflow: hidden;
     box-shadow: 0 -8px 24px rgb(0 0 0 / 0.15);
   }
-  .with-panel article {
-    padding-bottom: 62vh;
-  }
   @media (min-width: 900px) {
-    .with-panel article {
-      padding-bottom: 2rem;
-    }
     .reader.with-panel {
       grid-template-columns: 1fr 380px;
     }

@@ -120,7 +120,7 @@
               <strong>{book.title}</strong>
               {#if book.author}<span class="muted small">{book.author}</span>{/if}
               <span class="muted small">
-                {langName(book.languageId)} · sayfa {book.currentPage + 1}/{book.pageCount}
+                {langName(book.languageId)}{book.wordCount ? ` · ${book.wordCount.toLocaleString('tr-TR')} kelime` : ''}
               </span>
               {#if !book.finishedAt && $habit?.pace}
                 {@const left = formatRemaining(book.pageCount - book.currentPage - 1, $habit.pace)}
