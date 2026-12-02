@@ -119,6 +119,7 @@
     paragraphs = page?.paragraphs ?? [];
     pageIndex = i;
     selected = null;
+    bulkUndo = null;
     phraseSelection = '';
     selFab = null;
     focusedPara = null;
@@ -135,12 +136,28 @@
     }
   }
 
-  async function markRestKnown() {
-    const unknown = pageWords.filter((k) => !terms.has(k));
-    if (unknown.length) {
-      await markUnknownAsKnown(language.id, unknown);
-      for (const [k, v] of await loadTermMap(language.id)) if (!terms.has(k)) terms.set(k, v);
+  let bulkUndo = $state(null); // { keys: string[] } — words just bulk-marked, so it can be undone
+
+  /** Optional, explicit: marks every word on this page you haven't touched as known. Stays on the page. */
+  async function markPageKnown() {
+    const unknown = [...new Set(pageWords.filter((k) => !terms.has(k)))];
+    if (!unknown.length) return;
+    await markUnknownAsKnown(language.id, unknown);
+    for (const [k, v] of await loadTermMap(language.id)) if (!terms.has(k)) terms.set(k, v);
+    bulkUndo = { keys: unknown };
+  }
+
+  async function undoBulk() {
+    if (!bulkUndo) return;
+    for (const k of bulkUndo.keys) {
+      const row = terms.get(k);
+      if (row) await forgetTerm(row.id);
+      terms.delete(k);
     }
+    bulkUndo = null;
+  }
+
+  async function nextPage() {
     if (isLastPage) await finishBook();
     else await goTo(pageIndex + 1);
   }
@@ -433,23 +450,26 @@
       <footer>
         <div class="counter muted" aria-live="polite">
           Sayfa {pageIndex + 1} / {book.pageCount}
-          {#if unknownCount}· <strong class="new">{unknownCount} yeni kelime</strong>{/if}
         </div>
+        {#if bulkUndo}
+          <div class="bulk muted small" role="status">
+            {bulkUndo.keys.length} kelime “biliyorum” yapıldı.
+            <button class="link" onclick={undoBulk}>Geri al</button>
+          </div>
+        {:else if unknownCount > 0}
+          <div class="bulk muted small">
+            Bu sayfada {unknownCount} kelimeye hiç dokunmadın.
+            <button class="link" onclick={markPageKnown} title="Dokunmadığın tüm kelimeler “biliyorum” olarak kaydedilir">
+              Hepsini biliyorum say
+            </button>
+          </div>
+        {/if}
         <div class="nav">
           <button class="step" onclick={() => goTo(pageIndex - 1)} disabled={pageIndex === 0} aria-label="Önceki sayfa" title="Önceki sayfa (←)"
             >←</button
           >
-          {#if !isLastPage}
-            <button class="step" onclick={() => goTo(pageIndex + 1)} aria-label="Sonraki sayfa (kelimeleri işaretlemeden)" title="Kelimeleri işaretlemeden sonraki sayfa (→)"
-              >→</button
-            >
-          {/if}
-          <button
-            class="primary go"
-            onclick={markRestKnown}
-            title="Bu sayfada işaretlemediğin tüm kelimeler “biliyorum” olarak kaydedilir"
-          >
-            {isLastPage ? '✓ Bitir' : '✓ Bildim, devam et'}
+          <button class="primary go" onclick={nextPage} title={isLastPage ? 'Kitabı bitir' : 'Sonraki sayfa (→)'}>
+            {isLastPage ? '✓ Kitabı bitir' : 'Sonraki sayfa →'}
           </button>
         </div>
       </footer>
@@ -813,9 +833,17 @@
     text-align: center;
     font-size: 0.85rem;
   }
-  .counter .new {
+  .bulk {
+    text-align: center;
+  }
+  .link {
+    border: none;
+    background: none;
+    padding: 0.2rem 0.3rem;
+    min-height: 0;
     color: var(--accent);
-    font-weight: 600;
+    text-decoration: underline;
+    font-size: inherit;
   }
   .nav {
     display: flex;
