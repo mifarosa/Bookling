@@ -1,9 +1,37 @@
 <script>
   import { liveQuery } from 'dexie';
   import { db, deleteBook } from '../lib/db.js';
+  import {
+    computeStreak,
+    dayKey,
+    formatDuration,
+    formatRemaining,
+    getGoalMinutes,
+    loadTotals,
+    readingPace
+  } from '../lib/habits.js';
+  import { getReminder, isPastTime } from '../lib/reminder.js';
 
   const books = liveQuery(() => db.books.orderBy('lastOpenedAt').reverse().toArray());
   const languages = liveQuery(() => db.languages.toArray());
+
+  // Today's goal ring, streak and per-book time-left estimate. Re-queries when reading rows change.
+  const habit = liveQuery(async () => {
+    const [goalMin, totals, reminder] = await Promise.all([getGoalMinutes(), loadTotals(), getReminder()]);
+    const goalSec = goalMin * 60;
+    const today = totals.get(dayKey())?.seconds ?? 0;
+    return {
+      goalMin,
+      today,
+      streak: computeStreak(totals, goalSec),
+      pace: readingPace(totals),
+      nudge: reminder.enabled && isPastTime(reminder.time) && today < goalSec
+    };
+  });
+  const RING = 2 * Math.PI * 26;
+  const ringOffset = $derived($habit ? RING * (1 - Math.min(1, $habit.today / ($habit.goalMin * 60))) : RING);
+  const goalMet = $derived($habit ? $habit.today >= $habit.goalMin * 60 : false);
+  const lastBook = $derived($books?.find((b) => !b.finishedAt) ?? null);
 
   const langName = (id) => $languages?.find((l) => l.id === id)?.name ?? '';
 
@@ -42,6 +70,28 @@
       <a class="button primary" href="#/import">İlk kitabını ekle</a>
     </div>
   {:else if $books}
+    {#if $habit}
+      <section class="card today" aria-label="Bugünkü okuma hedefi">
+        <svg class="ring" viewBox="0 0 60 60" aria-hidden="true">
+          <circle cx="30" cy="30" r="26" class="track" />
+          <circle cx="30" cy="30" r="26" class="fill" class:met={goalMet} stroke-dasharray={RING} stroke-dashoffset={ringOffset} />
+          <text x="30" y="35" text-anchor="middle">{goalMet ? '✓' : Math.floor($habit.today / 60)}</text>
+        </svg>
+        <div class="today-text">
+          <strong>
+            {#if goalMet}Bugünün hedefi tamam! 🎉{:else}Bugün {formatDuration($habit.today)} / {$habit.goalMin} dk{/if}
+          </strong>
+          <span class="muted small">
+            {#if $habit.streak > 0}🔥 {$habit.streak} günlük seri{:else}Hedefe ulaşınca serin başlar{/if}
+          </span>
+          {#if $habit.nudge}<span class="small nudge">Bugün henüz hedefin tamamlanmadı.</span>{/if}
+        </div>
+        {#if lastBook}
+          <a class="button primary" href="#/read/{lastBook.id}">{goalMet ? 'Okumaya devam' : 'Oku'}</a>
+        {/if}
+      </section>
+    {/if}
+
     {#if $books.length > 5}
       <input
         class="search"
@@ -64,7 +114,7 @@
           <a class="open" href="#/read/{book.id}" aria-label="{book.title} kitabını aç, %{progress}">
             <div class="cover" style="background: linear-gradient(155deg, hsl({hue} 55% 45%), hsl({hue} 60% 30%))">
               <span class="initial">{book.title.trim().charAt(0).toUpperCase() || '?'}</span>
-              <span class="pct">%{progress}</span>
+              <span class="pct">{book.finishedAt ? '✓ Bitti' : `%${progress}`}</span>
             </div>
             <div class="meta">
               <strong>{book.title}</strong>
@@ -72,6 +122,10 @@
               <span class="muted small">
                 {langName(book.languageId)} · sayfa {book.currentPage + 1}/{book.pageCount}
               </span>
+              {#if !book.finishedAt && $habit?.pace}
+                {@const left = formatRemaining(book.pageCount - book.currentPage - 1, $habit.pace)}
+                {#if left}<span class="muted small">Kalan: {left}</span>{/if}
+              {/if}
               <span class="bar"><span style="width: {progress}%"></span></span>
             </div>
           </a>
@@ -88,6 +142,50 @@
   .header {
     justify-content: space-between;
     margin-bottom: 0.25rem;
+  }
+  .today {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    margin-bottom: 1.25rem;
+  }
+  .today-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+  .nudge {
+    color: var(--accent);
+  }
+  .ring {
+    width: 3.6rem;
+    height: 3.6rem;
+    flex: none;
+    transform: rotate(-90deg);
+  }
+  .ring circle {
+    fill: none;
+    stroke-width: 6;
+  }
+  .ring .track {
+    stroke: var(--border);
+  }
+  .ring .fill {
+    stroke: var(--accent);
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.4s ease;
+  }
+  .ring .fill.met {
+    stroke: #2da44e;
+  }
+  .ring text {
+    transform: rotate(90deg);
+    transform-origin: 30px 30px;
+    font-size: 17px;
+    font-weight: 700;
+    fill: var(--text);
   }
   .search {
     width: 100%;

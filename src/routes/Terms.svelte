@@ -1,6 +1,6 @@
 <script>
   import { liveQuery } from 'dexie';
-  import { db, STATUS } from '../lib/db.js';
+  import { db, forgetTerm, STATUS } from '../lib/db.js';
   import { exportLuteCsv, importLuteCsv, statusToLute } from '../lib/lute.js';
   import { downloadText } from '../lib/download.js';
 
@@ -61,7 +61,7 @@
   }
 
   async function remove(t) {
-    if (confirm(`"${t.text}" kelimesi silinsin mi?`)) await db.terms.delete(t.id);
+    if (confirm(`"${t.text}" kelimesi silinsin mi?`)) await forgetTerm(t.id);
   }
 
   const STATUS_FILTERS = [

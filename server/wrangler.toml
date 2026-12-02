@@ -1,0 +1,16 @@
+name = "bookling-push"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[kv_namespaces]]
+binding = "SUBS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"   # npx wrangler kv namespace create SUBS
+
+[vars]
+ALLOWED_ORIGIN = "https://bookling.mifarosa.com"
+VAPID_SUBJECT = "mailto:you@example.com"     # a contact address the push services can reach; change it
+VAPID_PUBLIC_KEY = "REPLACE_WITH_PUBLIC_KEY" # from scripts/generate-vapid.mjs
+# Secret (not stored in this file):  npx wrangler secret put VAPID_PRIVATE_JWK

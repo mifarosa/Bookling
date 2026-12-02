@@ -76,3 +76,27 @@ Svelte 5, Vite, Dexie (IndexedDB), JSZip (EPUB parsing), vite-plugin-pwa / Workb
 Your books and terms live only in this browser's storage. Bookling asks the browser to keep the data
 persistent, but browsers (especially iOS Safari) may still clear it; export your terms as CSV from the
 Terms page regularly.
+
+## Sync, Gmail import and reading habit
+
+**Google (Drive sync + Gmail import)** — no server needed. Create a Google Cloud OAuth *Web* client ID
+(enable the Drive and Gmail APIs; authorized JavaScript origin = your site URL; add yourself as a test user),
+paste it in *Settings → Google ile her yerden oku*, or bake it in with `VITE_GOOGLE_CLIENT_ID`. Library, progress,
+terms, notes and reading log sync through a hidden app folder in your own Drive; books e-mailed to yourself
+(EPUB/TXT attachments) can be imported from the Import page.
+
+**Daily reminder (Web Push)** — delivered by the small server in [`server/`](server) so it works with the app
+closed. The app only tells it *subscribe / unsubscribe / goal-met-today*; cancelling in the app (or revoking the
+notification permission) cancels it on the server too.
+
+```sh
+cd server
+node scripts/generate-vapid.mjs           # prints the public key + the private JWK
+npx wrangler kv namespace create SUBS      # put the id in wrangler.toml
+npx wrangler secret put VAPID_PRIVATE_JWK  # paste the private JWK
+# edit wrangler.toml: VAPID_PUBLIC_KEY, VAPID_SUBJECT, ALLOWED_ORIGIN
+npx wrangler deploy
+```
+
+Then paste the Worker URL in *Settings → Okuma alışkanlığı* (or build with `VITE_PUSH_SERVER`).
+On iPhone, add the app to the home screen first (required for web push).

@@ -37,3 +37,26 @@ self.addEventListener('fetch', (event) => {
     })()
   );
 });
+
+// Daily reminder from the reminder server (a payload-less Web Push).
+self.addEventListener('push', (event) => {
+  event.waitUntil(
+    self.registration.showNotification('Bookling 📖', {
+      body: 'Bugünkü okumanı yapmayı unutma. Birkaç sayfa yeter!',
+      icon: 'icon-192.png',
+      tag: 'daily-reminder'
+    })
+  );
+});
+
+// Tapping the daily reminder brings the app (or a new window) to the front.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (clients.length) return clients[0].focus();
+      return self.clients.openWindow(self.registration.scope);
+    })()
+  );
+});

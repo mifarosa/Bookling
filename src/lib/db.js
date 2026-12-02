@@ -28,6 +28,37 @@ db.version(2).stores({
   notes: '++id, bookId, [bookId+pageIndex], updatedAt'
 });
 
+// v3: reading habit tracking + stable book ids so libraries can be synced between devices.
+// `readingLog` has one row per (day, device): `${date}|${deviceId}` -> seconds/pages read.
+db.version(3)
+  .stores({
+    books: '++id, uid, languageId, lastOpenedAt',
+    readingLog: 'key, date'
+  })
+  .upgrade(async (tx) => {
+    await tx
+      .table('books')
+      .toCollection()
+      .modify((b) => {
+        if (!b.uid) b.uid = newUid();
+      });
+  });
+
+export function newUid() {
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+/** A random id for this browser/device, used to keep per-device reading totals apart when syncing. */
+export async function deviceId() {
+  const row = await db.settings.get('deviceId');
+  if (row?.value) return row.value;
+  const value = newUid();
+  await db.settings.put({ key: 'deviceId', value });
+  return value;
+}
+
 /** `translateTo` is the target language for the built-in machine translation lookup. */
 export const DEFAULT_LANGUAGES = [
   { name: 'English', code: 'en', translateTo: 'tr', rightToLeft: false },
@@ -100,8 +131,34 @@ export async function markUnknownAsKnown(languageId, words) {
   return rows.length;
 }
 
+/**
+ * Deletes a term and remembers when, so a sync doesn't resurrect it from another device.
+ * Tombstones live in settings.deletedTerms as `${languageName}|${text}` -> timestamp.
+ */
+export async function forgetTerm(id) {
+  await db.transaction('rw', db.terms, db.languages, db.settings, async () => {
+    const term = await db.terms.get(id);
+    if (!term) return;
+    const lang = await db.languages.get(term.languageId);
+    if (lang) {
+      const row = await db.settings.get('deletedTerms');
+      await db.settings.put({
+        key: 'deletedTerms',
+        value: { ...(row?.value ?? {}), [`${lang.name}|${term.text}`]: Date.now() }
+      });
+    }
+    await db.terms.delete(id);
+  });
+}
+
 export async function deleteBook(bookId) {
-  await db.transaction('rw', db.books, db.pages, db.notes, async () => {
+  await db.transaction('rw', db.books, db.pages, db.notes, db.settings, async () => {
+    // Remember the deletion so a sync doesn't bring the book back from another device.
+    const book = await db.books.get(bookId);
+    if (book?.uid) {
+      const row = await db.settings.get('deletedBookUids');
+      await db.settings.put({ key: 'deletedBookUids', value: [...new Set([...(row?.value ?? []), book.uid])] });
+    }
     await db.pages.where('bookId').equals(bookId).delete();
     await db.notes.where('bookId').equals(bookId).delete();
     await db.books.delete(bookId);
