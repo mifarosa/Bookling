@@ -1,6 +1,8 @@
 <script>
   import { onMount } from 'svelte';
+  import { reconcileReminder } from './lib/reminder.js';
   import { ensureSeedData } from './lib/db.js';
+  import { syncSoon } from './lib/sync.js';
   import { route } from './lib/router.svelte.js';
   import Library from './routes/Library.svelte';
   import Import from './routes/Import.svelte';
@@ -11,17 +13,40 @@
 
   let ready = $state(false);
   let error = $state('');
+  let notice = $state('');
 
-  onMount(async () => {
-    try {
-      await ensureSeedData();
-      ready = true;
-    } catch (e) {
-      error = e.message || String(e);
-    }
+  onMount(() => {
+    (async () => {
+      try {
+        await ensureSeedData();
+        ready = true;
+        notice = await reconcileReminder().catch(() => '');
+        syncSoon(1500); // pick up changes from other devices on open
+        document.addEventListener('visibilitychange', onVisible);
+      } catch (e) {
+        error = e.message || String(e);
+      }
+    })();
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   });
 
+  let lastVisibleSync = Date.now();
+  function onVisible() {
+    if (document.visibilityState !== 'visible' || Date.now() - lastVisibleSync < 5 * 60_000) return;
+    lastVisibleSync = Date.now();
+    syncSoon(1000);
+  }
+
   const section = $derived(route.parts[0] || 'library');
+
+  // Leaving the reader is a natural moment to push progress to Drive.
+  let prevSection = 'library';
+  $effect(() => {
+    if (prevSection === 'read' && section !== 'read') syncSoon(4000);
+    prevSection = section;
+  });
 
   // "Import" lives under the Library tab, so keep that tab highlighted there.
   const activeTab = $derived(section === 'import' ? 'library' : section);
@@ -59,6 +84,13 @@
       ☕ <span class="coffee-text">Kahve ısmarla</span>
     </a>
   </header>
+{/if}
+
+{#if notice && section !== 'read'}
+  <div class="notice" role="status">
+    <span>{notice}</span>
+    <button class="ghost" onclick={() => (notice = '')} aria-label="Kapat">✕</button>
+  </div>
 {/if}
 
 <main class:with-nav={section !== 'read'}>
@@ -182,11 +214,35 @@
     }
   }
 
+  .notice {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.6rem 1rem;
+    font-size: 0.9rem;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    border-bottom: 1px solid var(--border);
+  }
+  .notice span {
+    flex: 1;
+  }
   main.with-nav {
     min-height: calc(100dvh - 3.2rem);
   }
   @media (max-width: 639px) {
-    main.with-nav {
+    .notice {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.6rem 1rem;
+    font-size: 0.9rem;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    border-bottom: 1px solid var(--border);
+  }
+  .notice span {
+    flex: 1;
+  }
+  main.with-nav {
       /* room for the fixed bottom tab bar */
       padding-bottom: calc(4.2rem + env(safe-area-inset-bottom));
     }

@@ -1,9 +1,10 @@
 <script>
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import {
     db,
     deleteNote,
+    forgetTerm,
     loadTermMap,
     markUnknownAsKnown,
     normalizeTerm,
@@ -15,6 +16,8 @@
     STATUS
   } from '../lib/db.js';
   import { tokenize } from '../lib/tokenize.js';
+  import { createReadingTimer, formatDuration } from '../lib/habits.js';
+  import { reportDoneIfMet } from '../lib/reminder.js';
   import { navigate } from '../lib/router.svelte.js';
   import TermPanel from '../components/TermPanel.svelte';
   import SelectionPanel from '../components/SelectionPanel.svelte';
@@ -32,6 +35,8 @@
   let fontSize = $state(1.2);
   let fontFamily = $state('serif'); // 'serif' | 'sans'
   let readingTheme = $state('light'); // 'light' | 'sepia' | 'dark'
+  let lineSpacing = $state('normal'); // 'tight' | 'normal' | 'airy'
+  const LINE_HEIGHT = { tight: 1.55, normal: 1.7, airy: 1.95 };
   let selected = $state(null); // { word, key }
   let phraseSelection = $state(''); // the text shown in SelectionPanel, once the user taps "Çevir"
   let selFab = $state(null); // { text, x, y } — the floating "Çevir" button for an active text selection
@@ -43,6 +48,8 @@
   let showToc = $state(false);
   let showNotes = $state(false);
   let showAppearance = $state(false);
+  let finished = $state(null); // { seconds, learned, pages } once the last page is done
+  let timer = null;
   const terms = new SvelteMap();
   const notes = new SvelteMap(); // paragraphIndex -> note row, for the current page
   let allNotes = $state([]);
@@ -80,14 +87,19 @@
       for (const [k, v] of await loadTermMap(book.languageId)) terms.set(k, v);
       allNotes = await notesForBook(bookId);
 
-      const [fs, ff, rt] = await Promise.all([
+      const [fs, ff, rt, ls] = await Promise.all([
         db.settings.get('fontSize'),
         db.settings.get('readerFont'),
-        db.settings.get('readingTheme')
+        db.settings.get('readingTheme'),
+        db.settings.get('lineSpacing')
       ]);
+      if (ls && LINE_HEIGHT[ls.value]) lineSpacing = ls.value;
       if (fs) fontSize = fs.value;
       if (ff) fontFamily = ff.value;
       if (rt) readingTheme = rt.value;
+
+      timer = createReadingTimer(bookId, { onFlush: reportDoneIfMet });
+      timer.start();
 
       const anchor = book.resumeAnchor;
       await goTo(book.currentPage ?? 0, { paragraph: anchor?.page === book.currentPage ? anchor.paragraph : undefined });
@@ -96,8 +108,13 @@
     }
   });
 
+  onDestroy(() => {
+    timer?.stop();
+  });
+
   async function goTo(index, { paragraph } = {}) {
     const i = Math.max(0, Math.min(index, book.pageCount - 1));
+    if (timer && i === pageIndex + 1) timer.pageTurned(); // only natural forward turns count for pace
     const page = await db.pages.where({ bookId, index: i }).first();
     paragraphs = page?.paragraphs ?? [];
     pageIndex = i;
@@ -124,8 +141,21 @@
       await markUnknownAsKnown(language.id, unknown);
       for (const [k, v] of await loadTermMap(language.id)) if (!terms.has(k)) terms.set(k, v);
     }
-    if (isLastPage) navigate('/');
+    if (isLastPage) await finishBook();
     else await goTo(pageIndex + 1);
+  }
+
+  async function finishBook() {
+    timer?.pageTurned();
+    await timer?.flush();
+    const fresh = await db.books.get(bookId);
+    await db.books.update(bookId, { finishedAt: Date.now() });
+    const learned = await db.terms
+      .where('languageId')
+      .equals(book.languageId)
+      .filter((t) => t.createdAt >= book.createdAt && t.status >= 1 && t.status <= 5)
+      .count();
+    finished = { seconds: fresh?.readSeconds ?? 0, learned, pages: book.pageCount };
   }
 
   /** True while the user has an actual (non-collapsed) text selection — the tail end of a drag-select,
@@ -185,7 +215,7 @@
 
   async function forget() {
     const row = terms.get(selected.key);
-    if (row) await db.terms.delete(row.id);
+    if (row) await forgetTerm(row.id);
     terms.delete(selected.key);
   }
 
@@ -197,6 +227,11 @@
   async function setFontFamily(value) {
     fontFamily = value;
     await db.settings.put({ key: 'readerFont', value });
+  }
+
+  async function setLineSpacing(value) {
+    lineSpacing = value;
+    await db.settings.put({ key: 'lineSpacing', value });
   }
 
   async function setTheme(value) {
@@ -294,7 +329,7 @@
       if (e.key === 'Escape') phraseSelection = '';
       return;
     }
-    if (showToc || showNotes || showAppearance) return; // Sheet handles its own Escape
+    if (showToc || showNotes || showAppearance || finished) return; // Sheet handles its own Escape
     if (e.key === 'ArrowRight' && !isLastPage) goTo(pageIndex + 1);
     else if (e.key === 'ArrowLeft' && pageIndex > 0) goTo(pageIndex - 1);
     else if (e.key === 'Escape') focusedPara = null;
@@ -333,7 +368,7 @@
 
       <article
         bind:this={articleEl}
-        style="font-size: {fontSize}rem; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}"
+        style="font-size: {fontSize}rem; line-height: {LINE_HEIGHT[lineSpacing]}; font-family: {fontFamily === 'sans' ? SANS_STACK : 'var(--reader-font)'}"
         dir={language?.rightToLeft ? 'rtl' : 'auto'}
         lang={language?.code || undefined}
       >
@@ -448,6 +483,24 @@
     </button>
   {/if}
 
+  {#if finished}
+    <Sheet title="Kitabı bitirdin! 🎉" onclose={() => navigate('/')}>
+      <div class="finish">
+        <p class="finish-title"><strong>{book.title}</strong></p>
+        <ul class="finish-stats">
+          <li><strong>{finished.pages}</strong><span>sayfa</span></li>
+          {#if finished.seconds >= 60}<li><strong>{formatDuration(finished.seconds)}</strong><span>okuma süresi</span></li>{/if}
+          <li><strong>{finished.learned}</strong><span>öğrenmeye aldığın kelime</span></li>
+        </ul>
+        <p class="muted">Güzel iş! Okuma alışkanlığın böyle büyüyor.</p>
+        <div class="row">
+          <button class="primary" onclick={() => navigate('/')}>Kitaplığa dön</button>
+          <button onclick={() => navigate('/stats')}>İstatistiklerim</button>
+        </div>
+      </div>
+    </Sheet>
+  {/if}
+
   {#if showToc}
     <Sheet title="İçindekiler" onclose={() => (showToc = false)}>
       {#if chapters.length}
@@ -503,6 +556,14 @@
           <div class="row">
             <button class:on={fontFamily === 'serif'} onclick={() => setFontFamily('serif')}>Serif</button>
             <button class:on={fontFamily === 'sans'} onclick={() => setFontFamily('sans')}>Sans</button>
+          </div>
+        </div>
+        <div class="group">
+          <span class="muted small">Satır aralığı</span>
+          <div class="row">
+            <button class:on={lineSpacing === 'tight'} onclick={() => setLineSpacing('tight')}>Sıkı</button>
+            <button class:on={lineSpacing === 'normal'} onclick={() => setLineSpacing('normal')}>Normal</button>
+            <button class:on={lineSpacing === 'airy'} onclick={() => setLineSpacing('airy')}>Ferah</button>
           </div>
         </div>
         <div class="group">
@@ -636,9 +697,15 @@
   }
   article {
     flex: 1;
-    padding: 1rem 1.25rem 2rem;
-    line-height: 1.75;
+    width: 100%;
+    max-width: 36em; /* keeps lines near 60-70 characters however large the text is */
+    margin: 0 auto;
+    padding: 1.25rem 1.25rem 2.5rem;
+    line-height: 1.7;
     overflow-wrap: break-word;
+    hyphens: auto;
+    text-rendering: optimizeLegibility;
+    font-kerning: normal;
   }
   article h2 {
     font-size: 1.3em;
@@ -835,6 +902,44 @@
     font-size: 0.95rem;
   }
 
+  .finish {
+    display: grid;
+    gap: 0.9rem;
+    text-align: center;
+    padding-top: 0.5rem;
+  }
+  .finish p {
+    margin: 0;
+  }
+  .finish-title {
+    font-size: 1.15rem;
+  }
+  .finish-stats {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    justify-content: center;
+    gap: 1.5rem;
+    flex-wrap: wrap;
+  }
+  .finish-stats li {
+    display: grid;
+    gap: 0.1rem;
+    max-width: 8rem;
+  }
+  .finish-stats strong {
+    font-size: 1.6rem;
+    color: var(--accent);
+  }
+  .finish-stats span {
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .finish .row {
+    justify-content: center;
+  }
+
   .appearance {
     display: grid;
     gap: 1.1rem;
@@ -842,6 +947,9 @@
   .group {
     display: grid;
     gap: 0.4rem;
+  }
+  .appearance .row button {
+    flex: 1;
   }
   .themes button {
     flex: 1;

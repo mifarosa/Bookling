@@ -1,4 +1,4 @@
-import { db, requestPersistentStorage } from '../db.js';
+import { db, newUid, requestPersistentStorage } from '../db.js';
 import { paginate } from '../paginate.js';
 import { countWords } from '../tokenize.js';
 import { importEpub } from './epub.js';
@@ -25,7 +25,7 @@ function wordsIn(paragraphs, code) {
  */
 export async function saveBook(parsed, language, wordsPerPage) {
   const { pages, blockPage } = paginate(parsed.blocks, language.code, wordsPerPage);
-  if (!pages.length) throw new Error('The text is empty.');
+  if (!pages.length) throw new Error('Metin boş görünüyor.');
 
   const wordCount = pages.reduce((sum, p) => sum + wordsIn(p, language.code), 0);
 
@@ -40,7 +40,8 @@ export async function saveBook(parsed, language, wordsPerPage) {
 
   const bookId = await db.transaction('rw', db.books, db.pages, async () => {
     const id = await db.books.add({
-      title: parsed.title || 'Untitled',
+      uid: newUid(),
+      title: parsed.title || 'Adsız',
       author: parsed.author || '',
       languageId: language.id,
       pageCount: pages.length,

@@ -5,6 +5,15 @@
   import { DEFAULT_WORDS_PER_PAGE } from '../lib/paginate.js';
   import { takeSharedPayload } from '../lib/share.js';
   import { route, navigate } from '../lib/router.svelte.js';
+  import { isConnected } from '../lib/google.js';
+  import {
+    fetchAttachmentFile,
+    getImportedKeys,
+    importKey,
+    listBookEmails,
+    markImported
+  } from '../lib/gmail.js';
+  import { syncSoon } from '../lib/sync.js';
 
   let languages = $state([]);
   let languageId = $state(null);
@@ -16,7 +25,16 @@
   let error = $state('');
   let dragging = $state(false);
 
+  // Gmail: mails with an EPUB/TXT attached.
+  let googleOn = $state(false);
+  let mails = $state(null); // null = not loaded yet
+  let mailBusy = $state(false);
+  let mailMsg = $state('');
+  let mailErr = $state('');
+  let picked = $state({}); // `${mailId}:${filename}` -> true
+
   onMount(async () => {
+    googleOn = await isConnected();
     languages = await db.languages.orderBy('name').toArray();
     const last = await db.settings.get('lastLanguageId');
     languageId = languages.find((l) => l.id === last?.value)?.id ?? languages[0]?.id ?? null;
@@ -41,6 +59,59 @@
     if (dropped) {
       file = dropped;
       error = '';
+    }
+  }
+
+  async function scanGmail() {
+    mailErr = mailMsg = '';
+    mailBusy = true;
+    try {
+      const [found, done] = await Promise.all([listBookEmails({ interactive: true }), getImportedKeys()]);
+      mails = found.map((m) => ({
+        ...m,
+        attachments: m.attachments.map((a) => ({ ...a, key: importKey(m.id, a.filename), done: done.has(importKey(m.id, a.filename)) }))
+      }));
+      picked = {};
+      for (const m of mails) for (const a of m.attachments) if (!a.done) picked[a.key] = true;
+      if (!mails.length) mailMsg = 'Kitap eki olan e-posta bulunamadı. Kendine EPUB/TXT eki olan bir e-posta gönder.';
+    } catch (err) {
+      mailErr = err.message || String(err);
+    } finally {
+      mailBusy = false;
+    }
+  }
+
+  async function importPicked() {
+    const language = languages.find((l) => l.id === languageId);
+    if (!language) {
+      mailErr = 'Lütfen yukarıdan kitabın dilini seç.';
+      return;
+    }
+    mailErr = mailMsg = '';
+    mailBusy = true;
+    let added = 0;
+    let lastId = null;
+    try {
+      for (const m of mails) {
+        for (const a of m.attachments) {
+          if (!picked[a.key] || a.done) continue;
+          mailMsg = `İndiriliyor: ${a.filename}`;
+          const file = await fetchAttachmentFile(m.id, a, { interactive: true });
+          const parsed = await parseFile(file);
+          lastId = await saveBook(parsed, language, Number(wordsPerPage) || DEFAULT_WORDS_PER_PAGE);
+          await markImported(a.key);
+          a.done = true;
+          picked[a.key] = false;
+          added++;
+        }
+      }
+      mailMsg = added ? `${added} kitap eklendi.` : 'Seçili kitap yok.';
+      if (added) syncSoon();
+      if (added === 1 && lastId != null) navigate(`/read/${lastId}`);
+    } catch (err) {
+      mailErr = err.message || String(err);
+    } finally {
+      mailBusy = false;
     }
   }
 
@@ -144,6 +215,43 @@
       <button class="primary" type="submit" disabled={busy}>{busy ? 'Ekleniyor…' : 'Kitabı ekle'}</button>
     </div>
   </form>
+
+  <section class="card gmail">
+    <h2>Gmail'den al</h2>
+    {#if !googleOn}
+      <p class="hint">
+        Kitabı kendine e-postayla gönder (EPUB ya da TXT eki), buradan tek dokunuşla kitaplığına al.
+        Bunun için önce <a href="#/settings">Ayarlar</a>'dan Google'a bağlan.
+      </p>
+    {:else}
+      <p class="hint">Kendine e-postayla gönderdiğin EPUB/TXT eklerini tarar. Dil ve sayfa boyutu için yukarıdaki seçimler kullanılır.</p>
+      <div class="row">
+        <button type="button" onclick={scanGmail} disabled={mailBusy}>{mailBusy && !mails ? 'Taranıyor…' : mails ? 'Yeniden tara' : 'E-postaları tara'}</button>
+      </div>
+      {#if mails?.length}
+        <ul class="mails">
+          {#each mails as m (m.id)}
+            {#each m.attachments as a (a.key)}
+              <li>
+                <label class="inline mail">
+                  <input type="checkbox" bind:checked={picked[a.key]} disabled={a.done || mailBusy} />
+                  <span class="mail-text">
+                    <strong>{a.filename}</strong>
+                    <span class="muted small">{m.subject}{a.done ? ' · zaten eklendi ✓' : ''}</span>
+                  </span>
+                </label>
+              </li>
+            {/each}
+          {/each}
+        </ul>
+        <button type="button" class="primary" onclick={importPicked} disabled={mailBusy}>
+          {mailBusy ? 'Ekleniyor…' : 'Seçilenleri kitaplığa ekle'}
+        </button>
+      {/if}
+    {/if}
+    {#if mailMsg}<p class="hint" role="status">{mailMsg}</p>{/if}
+    {#if mailErr}<p class="error" role="alert">{mailErr}</p>{/if}
+  </section>
 </div>
 
 <style>
@@ -230,6 +338,36 @@
   }
   summary {
     cursor: pointer;
+  }
+  .gmail {
+    margin-top: 1rem;
+    display: grid;
+    gap: 0.75rem;
+  }
+  .gmail h2,
+  .gmail p {
+    margin: 0;
+  }
+  .mails {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0.35rem;
+  }
+  .mail {
+    align-items: flex-start;
+    color: var(--text);
+    padding: 0.4rem 0;
+  }
+  .mail-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .small {
+    font-size: 0.85rem;
   }
   .actions {
     justify-content: flex-end;

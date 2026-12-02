@@ -1,6 +1,28 @@
 <script>
   import { liveQuery } from 'dexie';
   import { db, STATUS } from '../lib/db.js';
+  import { computeStreak, formatDuration, getGoalMinutes, lastDays, loadTotals } from '../lib/habits.js';
+
+  const WEEKDAYS = ['Paz', 'Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt'];
+
+  const habit = liveQuery(async () => {
+    const [goalMin, totals] = await Promise.all([getGoalMinutes(), loadTotals()]);
+    const days = lastDays(totals, 7).map((d) => {
+      const [y, m, dd] = d.date.split('-').map(Number);
+      return { ...d, label: WEEKDAYS[new Date(y, m - 1, dd).getDay()] };
+    });
+    const books = await db.books.toArray();
+    const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+    return {
+      goalMin,
+      days,
+      streak: computeStreak(totals, goalMin * 60),
+      seconds: days.reduce((s, d) => s + d.seconds, 0),
+      pages: days.reduce((s, d) => s + d.pages, 0),
+      daysRead: days.filter((d) => d.seconds >= 60).length,
+      finished: books.filter((b) => b.finishedAt && b.finishedAt >= weekAgo).length
+    };
+  });
 
   const stats = liveQuery(async () => {
     const [languages, terms, books] = await Promise.all([
@@ -27,6 +49,30 @@
 
 <div class="page">
   <h1>İstatistik</h1>
+  {#if $habit}
+    {@const maxSec = Math.max($habit.goalMin * 60, ...$habit.days.map((d) => d.seconds))}
+    <section class="card week">
+      <h2>Bu hafta</h2>
+      <div class="week-summary">
+        <div><strong>{formatDuration($habit.seconds)}</strong><span>okuma</span></div>
+        <div><strong>{$habit.daysRead}/7</strong><span>gün okundu</span></div>
+        <div><strong>{$habit.pages}</strong><span>sayfa</span></div>
+        <div><strong>🔥 {$habit.streak}</strong><span>gün seri</span></div>
+      </div>
+      <div class="days" role="img" aria-label="Son 7 günün okuma süresi">
+        <div class="goal-line" style="bottom: {($habit.goalMin * 60 / maxSec) * 100}%"></div>
+        {#each $habit.days as d}
+          <div class="day">
+            <span class="col" class:met={d.seconds >= $habit.goalMin * 60} style="height: {(d.seconds / maxSec) * 100}%" title="{formatDuration(d.seconds)}"></span>
+            <small>{d.label}</small>
+          </div>
+        {/each}
+      </div>
+      <p class="hint">Çizgi günlük hedefin ({$habit.goalMin} dk). Hedefi Ayarlar'dan değiştirebilirsin.</p>
+      {#if $habit.finished}<p class="hint">Bu hafta {$habit.finished} kitap bitirdin 🎉</p>{/if}
+    </section>
+  {/if}
+
   {#if $stats && $stats.length === 0}
     <div class="card empty-state">
       <span class="emoji" aria-hidden="true">📊</span>
@@ -63,6 +109,70 @@
 </div>
 
 <style>
+  .week {
+    margin-bottom: 1rem;
+    display: grid;
+    gap: 0.9rem;
+  }
+  .week h2,
+  .week p {
+    margin: 0;
+  }
+  .week-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
+    gap: 0.75rem;
+  }
+  .week-summary div {
+    display: grid;
+  }
+  .week-summary strong {
+    font-size: 1.3rem;
+    color: var(--accent);
+  }
+  .week-summary span {
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .days {
+    position: relative;
+    display: flex;
+    gap: 0.5rem;
+    height: 110px;
+    align-items: stretch;
+    padding-bottom: 1.2rem;
+  }
+  .day {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 0.2rem;
+    position: relative;
+  }
+  .col {
+    width: 100%;
+    min-height: 3px;
+    border-radius: 4px 4px 0 0;
+    background: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+  .col.met {
+    background: var(--accent);
+  }
+  .goal-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    margin-bottom: 1.2rem;
+    border-top: 1px dashed var(--muted);
+    opacity: 0.6;
+    pointer-events: none;
+  }
+  .day small {
+    position: absolute;
+    bottom: -1.2rem;
+  }
   .grid {
     display: grid;
     gap: 1rem;
