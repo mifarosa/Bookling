@@ -6,7 +6,6 @@
     deleteNote,
     forgetTerm,
     loadTermMap,
-    markUnknownAsKnown,
     normalizeTerm,
     notesForBook,
     saveNote,
@@ -68,11 +67,7 @@
     })
   );
 
-  const pageWords = $derived(
-    blocks.filter((b) => b.kind !== 'image').flatMap((b) => b.tokens.filter((t) => t.isWord).map((t) => t.key))
-  );
   const progressPct = $derived(book ? Math.round(((pageIndex + 1) / book.pageCount) * 100) : 0);
-  const unknownCount = $derived(new Set(pageWords.filter((k) => !terms.has(k))).size);
   const isLastPage = $derived(book ? pageIndex >= book.pageCount - 1 : true);
   const chapters = $derived(book?.chapters?.length > 1 ? book.chapters : []);
   const currentChapterTitle = $derived(
@@ -119,7 +114,6 @@
     paragraphs = page?.paragraphs ?? [];
     pageIndex = i;
     selected = null;
-    bulkUndo = null;
     phraseSelection = '';
     selFab = null;
     focusedPara = null;
@@ -134,27 +128,6 @@
     } else {
       window.scrollTo(0, 0);
     }
-  }
-
-  let bulkUndo = $state(null); // { keys: string[] } — words just bulk-marked, so it can be undone
-
-  /** Optional, explicit: marks every word on this page you haven't touched as known. Stays on the page. */
-  async function markPageKnown() {
-    const unknown = [...new Set(pageWords.filter((k) => !terms.has(k)))];
-    if (!unknown.length) return;
-    await markUnknownAsKnown(language.id, unknown);
-    for (const [k, v] of await loadTermMap(language.id)) if (!terms.has(k)) terms.set(k, v);
-    bulkUndo = { keys: unknown };
-  }
-
-  async function undoBulk() {
-    if (!bulkUndo) return;
-    for (const k of bulkUndo.keys) {
-      const row = terms.get(k);
-      if (row) await forgetTerm(row.id);
-      terms.delete(k);
-    }
-    bulkUndo = null;
   }
 
   async function nextPage() {
@@ -451,19 +424,6 @@
         <div class="counter muted" aria-live="polite">
           Sayfa {pageIndex + 1} / {book.pageCount}
         </div>
-        {#if bulkUndo}
-          <div class="bulk muted small" role="status">
-            {bulkUndo.keys.length} kelime “biliyorum” yapıldı.
-            <button class="link" onclick={undoBulk}>Geri al</button>
-          </div>
-        {:else if unknownCount > 0}
-          <div class="bulk muted small">
-            Bu sayfada {unknownCount} kelimeye hiç dokunmadın.
-            <button class="link" onclick={markPageKnown} title="Dokunmadığın tüm kelimeler “biliyorum” olarak kaydedilir">
-              Hepsini biliyorum say
-            </button>
-          </div>
-        {/if}
         <div class="nav">
           <button class="step" onclick={() => goTo(pageIndex - 1)} disabled={pageIndex === 0} aria-label="Önceki sayfa" title="Önceki sayfa (←)"
             >←</button
@@ -832,18 +792,6 @@
   .counter {
     text-align: center;
     font-size: 0.85rem;
-  }
-  .bulk {
-    text-align: center;
-  }
-  .link {
-    border: none;
-    background: none;
-    padding: 0.2rem 0.3rem;
-    min-height: 0;
-    color: var(--accent);
-    text-decoration: underline;
-    font-size: inherit;
   }
   .nav {
     display: flex;
