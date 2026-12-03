@@ -58,6 +58,13 @@ function validTz(tz) {
 
 const validEndpoint = (e) => typeof e === 'string' && e.length < 1000 && /^https:\/\//.test(e);
 
+// The schedule fields are also written as KV metadata, which `list` returns for free. The cron run
+// then reads (and pays for) only the subscriptions that are actually due, instead of every one of
+// them every 10 minutes. The endpoint stays in the value: it can be longer than metadata allows.
+const schedule = ({ time, tz, enabled, lastSent, doneDate }) => ({ time, tz, enabled, lastSent, doneDate });
+
+const save = (env, key, sub) => env.SUBS.put(key, JSON.stringify(sub), { metadata: schedule(sub) });
+
 export async function runReminders(env, now = new Date(), fetchFn = fetch) {
   const config = {
     publicKey: env.VAPID_PUBLIC_KEY,
@@ -68,7 +75,9 @@ export async function runReminders(env, now = new Date(), fetchFn = fetch) {
   let cursor;
   do {
     const page = await env.SUBS.list({ prefix: 'sub:', cursor });
-    for (const { name } of page.keys) {
+    for (const { name, metadata } of page.keys) {
+      // Entries written before metadata existed have none: read those to decide.
+      if (metadata && !isDue(metadata, now)) continue;
       const sub = await env.SUBS.get(name, 'json');
       if (!sub || !isDue(sub, now)) continue;
       try {
@@ -78,7 +87,7 @@ export async function runReminders(env, now = new Date(), fetchFn = fetch) {
           result.removed++;
         } else if (res.ok) {
           sub.lastSent = localNow(sub.tz, now).date;
-          await env.SUBS.put(name, JSON.stringify(sub));
+          await save(env, name, sub);
           result.sent++;
         } else result.failed++;
       } catch {
@@ -132,10 +141,7 @@ export async function handle(request, env) {
     const prev = await env.SUBS.get(key, 'json');
     // Changing the time today should be allowed to fire today, so keep lastSent only if the time is unchanged.
     const keep = prev && prev.time === body.time && prev.tz === body.tz ? prev : {};
-    await env.SUBS.put(
-      key,
-      JSON.stringify({ endpoint, time: body.time, tz: body.tz, enabled: true, lastSent: keep.lastSent, doneDate: keep.doneDate })
-    );
+    await save(env, key, { endpoint, time: body.time, tz: body.tz, enabled: true, lastSent: keep.lastSent, doneDate: keep.doneDate });
     return reply({ ok: true });
   }
 
@@ -149,7 +155,7 @@ export async function handle(request, env) {
     if (!validEndpoint(body?.endpoint) || !DATE_RE.test(body.date ?? '')) return reply({ error: 'invalid' }, 400);
     const key = await keyFor(body.endpoint);
     const sub = await env.SUBS.get(key, 'json');
-    if (sub) await env.SUBS.put(key, JSON.stringify({ ...sub, doneDate: body.date }));
+    if (sub) await save(env, key, { ...sub, doneDate: body.date });
     return reply({ ok: true });
   }
 

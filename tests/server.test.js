@@ -5,13 +5,23 @@ import { urlBase64ToUint8Array } from '../src/lib/reminder.js';
 
 class FakeKV {
   map = new Map();
+  meta = new Map();
+  reads = 0;
   async get(k, type) {
+    this.reads++;
     const v = this.map.get(k);
     return v == null ? null : type === 'json' ? JSON.parse(v) : v;
   }
-  async put(k, v) { this.map.set(k, v); }
-  async delete(k) { this.map.delete(k); }
-  async list({ prefix }) { return { keys: [...this.map.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }; }
+  async put(k, v, opts) {
+    this.map.set(k, v);
+    if (opts?.metadata) this.meta.set(k, opts.metadata);
+    else this.meta.delete(k);
+  }
+  async delete(k) { this.map.delete(k); this.meta.delete(k); }
+  async list({ prefix }) {
+    const keys = [...this.map.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name, metadata: this.meta.get(name) }));
+    return { keys, list_complete: true };
+  }
 }
 
 async function makeEnv() {
@@ -88,6 +98,24 @@ describe('reminder server', () => {
     await call(env, '/unsubscribe', { endpoint: sub().endpoint });
     expect(env.SUBS.map.size).toBe(0);
     expect(await runReminders(env, new Date(Date.UTC(2026, 4, 3, 20, 5)), fetchOk)).toMatchObject({ sent: 0 });
+  });
+
+  it('reads only the subscriptions that are due (schedule kept in KV metadata)', async () => {
+    const { env } = await makeEnv();
+    const fetchOk = async () => new Response(null, { status: 201 });
+    for (let i = 0; i < 5; i++) {
+      await call(env, '/subscribe', { subscription: sub(`https://push.example/${i}`), time: i === 0 ? '20:00' : '08:00', tz: 'UTC' });
+    }
+    env.SUBS.reads = 0;
+    const r = await runReminders(env, new Date(Date.UTC(2026, 4, 1, 20, 5)), fetchOk);
+    expect(r.sent).toBe(1);
+    expect(env.SUBS.reads).toBe(1); // the four not-due ones were skipped from the list alone
+
+    // An entry stored before metadata existed is still handled.
+    const key = [...env.SUBS.map.keys()][1];
+    env.SUBS.meta.delete(key);
+    await env.SUBS.put(key, JSON.stringify({ ...JSON.parse(env.SUBS.map.get(key)), time: '20:00' }));
+    expect(await runReminders(env, new Date(Date.UTC(2026, 4, 1, 20, 6)), fetchOk)).toMatchObject({ sent: 1 });
   });
 
   it('drops subscriptions the push service says are gone (410)', async () => {
