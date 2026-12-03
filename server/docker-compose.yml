@@ -1,0 +1,25 @@
+# docker compose up -d --build
+# Put HTTPS in front (Caddy below). Browsers only allow push and mixed content over HTTPS.
+services:
+  bookling:
+    build: .
+    restart: unless-stopped
+    environment:
+      ALLOWED_ORIGIN: https://mifarosa.github.io   # where the app is hosted (no trailing slash, no path)
+      TRUST_PROXY: "true"
+      VAPID_SUBJECT: mailto:you@example.com
+      QUOTA_MB: 200
+      # INVITE_CODE: some-secret          # uncomment so only people with the code can sign up
+      # ALLOW_REGISTRATION: "false"       # or close sign-ups once your friends are in
+    volumes:
+      - bookling-data:/data
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from bookling.example.com --to bookling:8787
+    volumes:
+      - caddy-data:/data
+volumes:
+  bookling-data:
+  caddy-data:

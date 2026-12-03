@@ -41,7 +41,7 @@
 
   const section = $derived(route.parts[0] || 'library');
 
-  // Leaving the reader is a natural moment to push progress to Drive.
+  // Leaving the reader is a natural moment to push progress to the server.
   let prevSection = 'library';
   $effect(() => {
     if (prevSection === 'read' && section !== 'read') syncSoon(4000);

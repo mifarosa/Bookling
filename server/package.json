@@ -1,0 +1,11 @@
+{
+  "name": "bookling-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Accounts, library sync and reminders for Bookling. No dependencies: Node 22+ with its built-in SQLite.",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js"
+  }
+}

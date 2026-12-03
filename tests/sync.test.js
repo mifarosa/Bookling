@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { applyState, emptyState, exportState, fingerprint, mergeStates } from '../src/lib/sync.js';
-import { decodeBase64Url, findAttachments, header, importKey } from '../src/lib/gmail.js';
 import { db, deleteBook, ensureSeedData, forgetTerm, saveTerm } from '../src/lib/db.js';
 
 const term = (lang, text, updatedAt, extra = {}) => ({ lang, text, status: 1, translation: '', updatedAt, ...extra });
@@ -103,33 +102,5 @@ describe('local database round trip', () => {
     expect(merged.books).toEqual([]);
     await applyState(merged);
     expect(await db.terms.count()).toBe(0);
-  });
-});
-
-describe('gmail helpers', () => {
-  it('finds epub/txt attachments in nested MIME parts and ignores others', () => {
-    const payload = {
-      headers: [{ name: 'Subject', value: 'Kitap' }],
-      parts: [
-        { mimeType: 'text/plain', filename: '', body: { size: 3 } },
-        {
-          mimeType: 'multipart/mixed',
-          parts: [
-            { filename: 'Emma.EPUB', mimeType: 'application/epub+zip', body: { attachmentId: 'a1', size: 9 } },
-            { filename: 'photo.jpg', mimeType: 'image/jpeg', body: { attachmentId: 'a2', size: 1 } },
-            { filename: 'notes.txt', mimeType: 'text/plain', body: { attachmentId: 'a3', size: 2 } }
-          ]
-        }
-      ]
-    };
-    expect(findAttachments(payload).map((a) => a.attachmentId)).toEqual(['a1', 'a3']);
-    expect(header(payload, 'subject')).toBe('Kitap');
-    expect(importKey('m1', 'Emma.EPUB')).toBe('m1:Emma.EPUB');
-  });
-
-  it('decodes base64url with and without padding', () => {
-    const bytes = decodeBase64Url('SGVsbG8_-_8'); // "Hello?>\xff" style url-safe chars
-    expect(Array.from(decodeBase64Url('SGk'))).toEqual([72, 105]);
-    expect(bytes.length).toBeGreaterThan(0);
   });
 });

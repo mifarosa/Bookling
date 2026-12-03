@@ -1,20 +1,15 @@
 import { db, deviceId } from './db.js';
-import { googleFetch } from './google.js';
+import { apiFetch, isLoggedIn } from './account.js';
 
 /**
- * Library sync through the user's own Google Drive (hidden appDataFolder, so nothing shows up in
- * their Drive UI and no server of ours is involved).
+ * Library sync through the Bookling server (see /server):
  *
- *  - state.json        terms, reading progress, notes, reading log, deletions (merged on every sync)
- *  - book-<uid>.json   a book's pages; written once, never changed
+ *  - /sync/state       one document with terms, reading progress, notes, reading log, deletions;
+ *                      merged on every sync, versioned so two devices never overwrite each other
+ *  - /books/<uid>      a book's pages (gzip); uploaded once, never changed
  *
  * Merging is a union, so syncing twice, or from two devices at once, is safe.
  */
-
-const DRIVE = 'https://www.googleapis.com/drive/v3';
-const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
-const STATE_FILE = 'state.json';
-const bookFile = (uid) => `book-${uid}.json`;
 
 // ---------------------------------------------------------------------------------------------
 // Pure merge logic (unit-tested)
@@ -288,52 +283,28 @@ async function pagesOf(bookId) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Drive
+// Server transport
 // ---------------------------------------------------------------------------------------------
 
-async function listFiles(opts) {
-  const files = [];
-  let pageToken = '';
-  do {
-    const q = new URLSearchParams({
-      spaces: 'appDataFolder',
-      pageSize: '1000',
-      fields: 'nextPageToken,files(id,name)'
-    });
-    if (pageToken) q.set('pageToken', pageToken);
-    const res = await googleFetch(`${DRIVE}/files?${q}`, {}, opts);
-    const data = await res.json();
-    files.push(...(data.files ?? []));
-    pageToken = data.nextPageToken ?? '';
-  } while (pageToken);
-  return new Map(files.map((f) => [f.name, f.id]));
+async function gzip(text) {
+  if (typeof CompressionStream === 'undefined') return null;
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-async function readJson(id, opts) {
-  const res = await googleFetch(`${DRIVE}/files/${id}?alt=media`, {}, opts);
-  return res.json();
+async function uploadBook(uid, pages) {
+  const text = JSON.stringify({ uid, pages });
+  const zipped = await gzip(text);
+  await apiFetch(`/books/${encodeURIComponent(uid)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...(zipped ? { 'Content-Encoding': 'gzip' } : {}) },
+    body: zipped ?? text
+  });
 }
 
-async function writeJson(name, value, existingId, opts) {
-  const body = JSON.stringify(value);
-  if (existingId) {
-    await googleFetch(
-      `${UPLOAD}/files/${existingId}?uploadType=media`,
-      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body },
-      opts
-    );
-    return;
-  }
-  const boundary = 'bookling' + Math.random().toString(36).slice(2);
-  const meta = JSON.stringify({ name, parents: ['appDataFolder'], mimeType: 'application/json' });
-  const multipart =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
-    `--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
-  await googleFetch(
-    `${UPLOAD}/files?uploadType=multipart`,
-    { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart },
-    opts
-  );
+async function fetchRemoteState() {
+  const { rev, state } = await (await apiFetch('/sync/state')).json();
+  return { rev, state: state ?? emptyState() };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -343,70 +314,86 @@ async function writeJson(name, value, existingId, opts) {
 let running = null;
 
 /**
- * Full two-way sync. Pass `interactive: true` from a click (may show Google's popup); the automatic
- * background runs stay silent and simply fail with an AuthError when a sign-in is needed.
- * @returns {Promise<{downloaded:number, uploaded:number}>}
+ * Full two-way sync.
+ * @returns {Promise<{downloaded:number, uploaded:number, failed:string[]}>} `failed` holds readable
+ *   messages for books that could not be transferred (e.g. the storage quota is full).
  */
-export function syncNow({ interactive = false, onProgress = () => {} } = {}) {
-  running ??= doSync({ interactive }, onProgress).finally(() => {
+export function syncNow({ onProgress = () => {} } = {}) {
+  running ??= doSync(onProgress).finally(() => {
     running = null;
   });
   return running;
 }
 
-async function doSync(opts, onProgress) {
+async function doSync(onProgress) {
   await deviceId();
-  onProgress('Drive taranıyor…');
-  const files = await listFiles(opts);
-
-  const remote = files.has(STATE_FILE) ? await readJson(files.get(STATE_FILE), opts) : emptyState();
-  const local = await exportState();
-  const merged = mergeStates(local, remote);
-  const missing = await applyState(merged);
-
+  const failed = [];
   let downloaded = 0;
-  for (const meta of missing) {
-    const id = files.get(bookFile(meta.uid));
-    if (!id) continue; // the other device hasn't uploaded its pages yet
-    onProgress(`İndiriliyor: ${meta.title}`);
-    const { pages } = await readJson(id, opts);
-    await addDownloadedBook(meta, pages);
-    downloaded++;
-  }
-
   let uploaded = 0;
-  for (const b of await db.books.toArray()) {
-    if (!b.uid || files.has(bookFile(b.uid))) continue;
-    onProgress(`Yükleniyor: ${b.title}`);
-    await writeJson(bookFile(b.uid), { uid: b.uid, pages: await pagesOf(b.id) }, null, opts);
-    uploaded++;
-  }
 
-  // Drop uploaded pages of deleted books so Drive doesn't keep them forever.
-  for (const uid of merged.deletedBookUids) {
-    const id = files.get(bookFile(uid));
-    if (id) await googleFetch(`${DRIVE}/files/${id}`, { method: 'DELETE' }, opts).catch(() => {});
-  }
+  // The state document is versioned: if another device saved in between, the server answers 409
+  // with its copy and we simply merge again.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    onProgress('Sunucuyla eşitleniyor…');
+    const { rev, state: remote } = await fetchRemoteState();
+    const merged = mergeStates(await exportState(), remote);
+    const missing = await applyState(merged);
 
-  // Write the final state back, only if it differs from what Drive already has.
-  const finalState = await exportState();
-  if (!files.has(STATE_FILE) || fingerprint(finalState) !== fingerprint(remote)) {
-    onProgress('Kaydediliyor…');
-    await writeJson(STATE_FILE, finalState, files.get(STATE_FILE), opts);
+    const onServer = new Map(((await (await apiFetch('/books')).json()).books ?? []).map((b) => [b.uid, b]));
+
+    for (const meta of missing) {
+      if (!onServer.has(meta.uid)) continue; // the other device hasn't uploaded its pages yet
+      onProgress(`İndiriliyor: ${meta.title}`);
+      try {
+        const { pages } = await (await apiFetch(`/books/${encodeURIComponent(meta.uid)}`)).json();
+        await addDownloadedBook(meta, pages);
+        downloaded++;
+      } catch (e) {
+        failed.push(`${meta.title}: ${e.message}`);
+      }
+    }
+
+    for (const b of await db.books.toArray()) {
+      if (!b.uid || onServer.has(b.uid)) continue;
+      onProgress(`Yükleniyor: ${b.title}`);
+      try {
+        await uploadBook(b.uid, await pagesOf(b.id));
+        onServer.set(b.uid, { uid: b.uid });
+        uploaded++;
+      } catch (e) {
+        if (e.name === 'AuthError') throw e;
+        failed.push(`${b.title}: ${e.message}`);
+      }
+    }
+
+    // Drop the stored pages of deleted books so the server doesn't keep them forever.
+    for (const uid of merged.deletedBookUids) {
+      if (onServer.has(uid)) await apiFetch(`/books/${encodeURIComponent(uid)}`, { method: 'DELETE' }).catch(() => {});
+    }
+
+    const finalState = await exportState();
+    if (rev !== 0 && fingerprint(finalState) === fingerprint(remote)) break;
+    const res = await apiFetch(
+      '/sync/state',
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseRev: rev, state: finalState }) },
+      { allow: [409] }
+    );
+    if (res.status !== 409) break;
+    if (attempt === 3) throw new Error('Başka bir cihaz aynı anda eşitliyor; birazdan tekrar dene.');
   }
 
   await db.settings.put({ key: 'lastSyncAt', value: Date.now() });
-  return { downloaded, uploaded };
+  return { downloaded, uploaded, failed };
 }
 
 let timer = null;
-/** Debounced silent background sync; errors (offline, sign-in needed) are swallowed on purpose. */
+/** Debounced silent background sync; errors (offline, signed out) are swallowed on purpose. */
 export function syncSoon(delay = 3000) {
   clearTimeout(timer);
   timer = setTimeout(async () => {
     try {
-      if (!(await db.settings.get('googleConnected'))?.value) return;
-      await syncNow({ interactive: false });
+      if (!(await isLoggedIn())) return;
+      await syncNow();
     } catch {
       // Settings shows the last successful sync time; nothing to interrupt the reader about.
     }
