@@ -1,27 +1,15 @@
 import { db } from './db.js';
+import { apiFetch, getApiUrl, isLoggedIn } from './account.js';
 import { dayKey, getGoalMinutes, loadTotals } from './habits.js';
 
 /**
- * Daily reading reminder, delivered by Web Push from the Bookling reminder server (see /server), so
- * it works with the app closed. The app only ever tells the server three things:
+ * Daily reading reminder, delivered by Web Push from your Bookling server (see /server), so it works
+ * with the app closed. The app only ever tells the server three things:
  *   subscribe (endpoint + reminder time + time zone), unsubscribe (cancelled), done (goal met today).
  */
 
 export function pushSupported() {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in globalThis && typeof Notification !== 'undefined';
-}
-
-export function hasBuiltInServer() {
-  return !!import.meta.env?.VITE_PUSH_SERVER;
-}
-
-export async function getServerUrl() {
-  const v = import.meta.env?.VITE_PUSH_SERVER || (await db.settings.get('pushServer'))?.value || '';
-  return v.replace(/\/+$/, '');
-}
-
-export async function setServerUrl(value) {
-  await db.settings.put({ key: 'pushServer', value: value.trim() });
 }
 
 export async function getReminder() {
@@ -42,38 +30,29 @@ export function urlBase64ToUint8Array(b64) {
 }
 
 async function post(path, body) {
-  const server = await getServerUrl();
-  if (!server) throw new Error('Hatırlatma sunucusunun adresi girilmemiş.');
-  let res;
-  try {
-    res = await fetch(server + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  } catch {
-    throw new Error('Hatırlatma sunucusuna ulaşılamadı (çevrimdışı olabilirsin).');
-  }
-  if (!res.ok) throw new Error(`Hatırlatma sunucusu hata döndürdü (${res.status}).`);
+  await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
 /** Turns the reminder on (or updates its time). Throws a user-readable Error on failure. */
 export async function enableReminder(time) {
   if (!pushSupported()) throw new Error('Bu tarayıcı bildirimleri desteklemiyor. iPhone\'da uygulamayı önce ana ekrana ekle.');
-  const server = await getServerUrl();
-  if (!server) throw new Error('Önce hatırlatma sunucusunun adresini gir.');
+  if (!(await getApiUrl()) || !(await isLoggedIn())) throw new Error('Hatırlatma için önce Ayarlar\'dan sunucuya giriş yap.');
 
   const perm = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
   if (perm !== 'granted') throw new Error('Bildirim izni verilmedi. Tarayıcı ayarlarından izin verebilirsin.');
 
   let publicKey;
   try {
-    publicKey = (await (await fetch(server + '/vapid')).json()).publicKey;
-  } catch {
-    throw new Error('Hatırlatma sunucusuna ulaşılamadı.');
+    publicKey = (await (await apiFetch('/vapid', {}, { auth: false })).json()).publicKey;
+  } catch (e) {
+    throw new Error(e.message || 'Sunucuya ulaşılamadı.');
   }
   const reg = await navigator.serviceWorker.ready;
   const sub =
     (await reg.pushManager.getSubscription()) ??
     (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) }));
 
-  await post('/subscribe', { subscription: sub.toJSON(), time, tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  await post('/push/subscribe', { subscription: sub.toJSON(), time, tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
   await db.settings.bulkPut([
     { key: 'reminderOn', value: true },
     { key: 'reminderTime', value: time },
@@ -102,7 +81,7 @@ async function flushPendingCancel() {
   const pending = (await db.settings.get('reminderCancelPending'))?.value;
   if (!pending) return true;
   try {
-    await post('/unsubscribe', { endpoint: pending });
+    await post('/push/unsubscribe', { endpoint: pending });
     await db.settings.delete('reminderCancelPending');
     await db.settings.delete('reminderEndpoint');
     return true;
@@ -122,7 +101,7 @@ export async function reportDoneIfMet() {
     if ((totals.get(today)?.seconds ?? 0) < goal * 60) return;
     const endpoint = (await db.settings.get('reminderEndpoint'))?.value;
     if (!endpoint) return;
-    await post('/done', { endpoint, date: today });
+    await post('/push/done', { endpoint, date: today });
     await db.settings.put({ key: 'doneReportedDate', value: today });
   } catch {
     // Offline: the next flush tries again.

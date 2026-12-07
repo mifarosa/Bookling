@@ -77,26 +77,14 @@ Your books and terms live only in this browser's storage. Bookling asks the brow
 persistent, but browsers (especially iOS Safari) may still clear it; export your terms as CSV from the
 Terms page regularly.
 
-## Sync, Gmail import and reading habit
+## Accounts, sync and reading habit
 
-**Google (Drive sync + Gmail import)** — no server needed. Create a Google Cloud OAuth *Web* client ID
-(enable the Drive and Gmail APIs; authorized JavaScript origin = your site URL; add yourself as a test user),
-paste it in *Settings → Google ile her yerden oku*, or bake it in with `VITE_GOOGLE_CLIENT_ID`. Library, progress,
-terms, notes and reading log sync through a hidden app folder in your own Drive; books e-mailed to yourself
-(EPUB/TXT attachments) can be imported from the Import page.
+Bookling can be used fully offline with no account. To read the same library on every device, run the small
+server in [`server/`](server) (Node 22+, SQLite, no dependencies; see its README for Docker/HTTPS) and sign in under
+*Settings → Hesap ve eşitleme* (or bake the address in with `VITE_API_URL`). The server stores, per user:
+reading progress, terms, notes and reading log (merged from all devices, so nothing is overwritten), the books
+themselves (gzip, per-user storage quota) and the daily-reminder subscription.
 
-**Daily reminder (Web Push)** — delivered by the small server in [`server/`](server) so it works with the app
-closed. The app only tells it *subscribe / unsubscribe / goal-met-today*; cancelling in the app (or revoking the
-notification permission) cancels it on the server too.
-
-```sh
-cd server
-node scripts/generate-vapid.mjs           # prints the public key + the private JWK
-npx wrangler kv namespace create SUBS      # put the id in wrangler.toml
-npx wrangler secret put VAPID_PRIVATE_JWK  # paste the private JWK
-# edit wrangler.toml: VAPID_PUBLIC_KEY, VAPID_SUBJECT, ALLOWED_ORIGIN
-npx wrangler deploy
-```
-
-Then paste the Worker URL in *Settings → Okuma alışkanlığı* (or build with `VITE_PUSH_SERVER`).
-On iPhone, add the app to the home screen first (required for web push).
+**Daily reminder (Web Push)** is sent by that server, so it works with the app closed. The app only tells it
+*subscribe / unsubscribe / goal-met-today*; cancelling in the app (or revoking the notification permission)
+cancels it on the server too. On iPhone, add the app to the home screen first (required for web push).

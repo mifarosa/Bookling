@@ -59,7 +59,10 @@
 <div class="page">
   <div class="row header">
     <h1>Kitaplık</h1>
-    <a class="button primary" href="#/import">＋ Kitap ekle</a>
+    <div class="row">
+      <a class="button" href="#/find">🔎 Kitap bul</a>
+      <a class="button primary" href="#/import">＋ Kitap ekle</a>
+    </div>
   </div>
 
   {#if $books && $books.length === 0}
@@ -67,7 +70,10 @@
       <span class="emoji" aria-hidden="true">📚</span>
       <h2>Henüz kitabın yok</h2>
       <p class="muted">Bir EPUB veya TXT dosyası ekle ya da bir metin yapıştır; okurken bilmediğin kelimelere dokunup çeviriye bak.</p>
-      <a class="button primary" href="#/import">İlk kitabını ekle</a>
+      <div class="row">
+        <a class="button primary" href="#/find">🔎 Kitap bul</a>
+        <a class="button" href="#/import">Dosyamı ekle</a>
+      </div>
     </div>
   {:else if $books}
     {#if $habit}

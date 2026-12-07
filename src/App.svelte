@@ -6,6 +6,7 @@
   import { route } from './lib/router.svelte.js';
   import Library from './routes/Library.svelte';
   import Import from './routes/Import.svelte';
+  import Find from './routes/Find.svelte';
   import Reader from './routes/Reader.svelte';
   import Terms from './routes/Terms.svelte';
   import Stats from './routes/Stats.svelte';
@@ -41,7 +42,7 @@
 
   const section = $derived(route.parts[0] || 'library');
 
-  // Leaving the reader is a natural moment to push progress to Drive.
+  // Leaving the reader is a natural moment to push progress to the server.
   let prevSection = 'library';
   $effect(() => {
     if (prevSection === 'read' && section !== 'read') syncSoon(4000);
@@ -49,7 +50,7 @@
   });
 
   // "Import" lives under the Library tab, so keep that tab highlighted there.
-  const activeTab = $derived(section === 'import' ? 'library' : section);
+  const activeTab = $derived(section === 'import' || section === 'find' ? 'library' : section);
 
   const nav = [
     { id: 'library', href: '#/', label: 'Kitaplık', icon: '📚' },
@@ -104,6 +105,8 @@
     {/key}
   {:else if section === 'import'}
     <Import />
+  {:else if section === 'find'}
+    <Find />
   {:else if section === 'terms'}
     <Terms />
   {:else if section === 'stats'}

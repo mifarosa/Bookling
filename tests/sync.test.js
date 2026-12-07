@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { applyState, emptyState, exportState, fingerprint, mergeStates } from '../src/lib/sync.js';
-import { decodeBase64Url, findAttachments, header, importKey } from '../src/lib/gmail.js';
 import { db, deleteBook, ensureSeedData, forgetTerm, saveTerm } from '../src/lib/db.js';
 
 const term = (lang, text, updatedAt, extra = {}) => ({ lang, text, status: 1, translation: '', updatedAt, ...extra });
@@ -37,7 +36,7 @@ describe('mergeStates', () => {
     const b = {
       ...emptyState(),
       books: [book('x'), book('y')],
-      notes: [{ bookUid: 'x', pageIndex: 0, paragraphIndex: 0, text: 'n', updatedAt: 1 }]
+      notes: [{ uid: 'n1', bookUid: 'x', pageIndex: 0, paragraphIndex: 0, text: 'n', updatedAt: 1 }]
     };
     const m = mergeStates(a, b);
     expect(m.books.map((x) => x.uid)).toEqual(['y']);
@@ -61,6 +60,19 @@ describe('mergeStates', () => {
     expect(fingerprint(mergeStates(a, b))).toBe(fingerprint(mergeStates(b, a)));
     const once = mergeStates(a, b);
     expect(fingerprint(mergeStates(once, b))).toBe(fingerprint(once));
+  });
+});
+
+describe('highlights', () => {
+  const hl = (uid, updatedAt, over = {}) => ({ uid, bookUid: 'x', pageIndex: 0, paragraphIndex: 0, kind: 'word', quote: 'q', text: '', updatedAt, ...over });
+
+  it('keeps several per paragraph, newest edit wins, deletions stick', () => {
+    const a = { ...emptyState(), books: [book('x')], notes: [hl('a', 1), hl('b', 5, { text: 'old' })] };
+    const b = { ...emptyState(), books: [book('x')], notes: [hl('b', 9, { text: 'new' }), hl('c', 2)], deletedNotes: ['a'] };
+    const m = mergeStates(a, b);
+    expect(m.notes.map((n) => n.uid).sort()).toEqual(['b', 'c']);
+    expect(m.notes.find((n) => n.uid === 'b').text).toBe('new');
+    expect(fingerprint(mergeStates(m, a))).toBe(fingerprint(m));
   });
 });
 
@@ -103,33 +115,5 @@ describe('local database round trip', () => {
     expect(merged.books).toEqual([]);
     await applyState(merged);
     expect(await db.terms.count()).toBe(0);
-  });
-});
-
-describe('gmail helpers', () => {
-  it('finds epub/txt attachments in nested MIME parts and ignores others', () => {
-    const payload = {
-      headers: [{ name: 'Subject', value: 'Kitap' }],
-      parts: [
-        { mimeType: 'text/plain', filename: '', body: { size: 3 } },
-        {
-          mimeType: 'multipart/mixed',
-          parts: [
-            { filename: 'Emma.EPUB', mimeType: 'application/epub+zip', body: { attachmentId: 'a1', size: 9 } },
-            { filename: 'photo.jpg', mimeType: 'image/jpeg', body: { attachmentId: 'a2', size: 1 } },
-            { filename: 'notes.txt', mimeType: 'text/plain', body: { attachmentId: 'a3', size: 2 } }
-          ]
-        }
-      ]
-    };
-    expect(findAttachments(payload).map((a) => a.attachmentId)).toEqual(['a1', 'a3']);
-    expect(header(payload, 'subject')).toBe('Kitap');
-    expect(importKey('m1', 'Emma.EPUB')).toBe('m1:Emma.EPUB');
-  });
-
-  it('decodes base64url with and without padding', () => {
-    const bytes = decodeBase64Url('SGVsbG8_-_8'); // "Hello?>\xff" style url-safe chars
-    expect(Array.from(decodeBase64Url('SGk'))).toEqual([72, 105]);
-    expect(bytes.length).toBeGreaterThan(0);
   });
 });

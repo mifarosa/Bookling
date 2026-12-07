@@ -42,6 +42,22 @@ db.version(3)
       .modify((b) => {
         if (!b.uid) b.uid = newUid();
       });
+
+// v4: the per-paragraph notes become a per-book log of highlights: a liked word, sentence or paragraph,
+// optionally with a note. A paragraph can hold several, so each row has its own `uid` (stable across devices).
+db.version(4)
+  .stores({ notes: '++id, &uid, bookId, [bookId+pageIndex], updatedAt' })
+  .upgrade(async (tx) => {
+    await tx
+      .table('notes')
+      .toCollection()
+      .modify((n) => {
+        n.uid ??= newUid();
+        n.kind ??= 'paragraph';
+        n.quote ??= n.excerpt ?? '';
+        delete n.excerpt;
+      });
+  });
   });
 
 export function newUid() {
@@ -174,24 +190,46 @@ export async function clearResumeAnchor(bookId) {
   await db.books.update(bookId, { resumeAnchor: null });
 }
 
-export function notesForBook(bookId) {
+export const HIGHLIGHT_KINDS = ['word', 'text', 'paragraph'];
+
+/** Everything the reader saved from this book: liked words, sentences and paragraphs, with optional notes. */
+export function highlightsForBook(bookId) {
   return db.notes.where('bookId').equals(bookId).toArray();
 }
 
-export async function saveNote(bookId, pageIndex, paragraphIndex, excerpt, text) {
+/** Saves a highlight. `note` is optional. Saving the same quote again just returns the existing row. */
+export async function addHighlight(bookId, { pageIndex, paragraphIndex, kind, quote, note = '' }) {
+  const text = String(quote ?? '').trim();
+  if (!text) throw new Error('Boş bir alıntı kaydedilemez.');
+  const existing = await db.notes.where({ bookId, pageIndex }).filter((n) => n.paragraphIndex === paragraphIndex && n.quote === text).first();
+  if (existing) return existing;
   const now = Date.now();
-  const existing = await db.notes.where({ bookId, pageIndex, paragraphIndex }).first();
-  if (existing) {
-    await db.notes.update(existing.id, { text, excerpt, updatedAt: now });
-    return { ...existing, text, excerpt, updatedAt: now };
-  }
-  const row = { bookId, pageIndex, paragraphIndex, excerpt, text, createdAt: now, updatedAt: now };
+  const row = { uid: newUid(), bookId, pageIndex, paragraphIndex, kind, quote: text, text: note.trim(), createdAt: now, updatedAt: now };
   row.id = await db.notes.add(row);
   return row;
 }
 
-export async function deleteNote(id) {
-  await db.notes.delete(id);
+export async function updateHighlightNote(id, note) {
+  const updatedAt = Date.now();
+  await db.notes.update(id, { text: note.trim(), updatedAt });
+  return db.notes.get(id);
+}
+
+export async function removeHighlight(id) {
+  await db.transaction('rw', db.notes, db.settings, async () => {
+    const row = await db.notes.get(id);
+    if (!row) return;
+    // Remember the deletion so a sync doesn't bring it back from another device.
+    const cur = await db.settings.get('deletedNotes');
+    await db.settings.put({ key: 'deletedNotes', value: { ...(cur?.value ?? {}), [row.uid]: Date.now() } });
+    await db.notes.delete(id);
+  });
+}
+
+/** Plain text for sharing: the quote, the reader's note, and where it comes from. */
+export function formatHighlight(h, book) {
+  const source = [book?.title, book?.author].filter(Boolean).join(' — ');
+  return [`“${h.quote}”`, h.text && `${h.text}`, source && `— ${source}`].filter(Boolean).join('\n\n');
 }
 
 /** Asks the browser not to evict our IndexedDB data (important on iOS). */
