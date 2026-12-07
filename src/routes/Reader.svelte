@@ -20,6 +20,7 @@
   import { buildSections, sectionOf } from '../lib/sections.js';
   import { createReadingTimer, formatDuration } from '../lib/habits.js';
   import { reportDoneIfMet } from '../lib/reminder.js';
+  import { syncSoon } from '../lib/sync.js';
   import { navigate } from '../lib/router.svelte.js';
   import TermPanel from '../components/TermPanel.svelte';
   import SelectionPanel from '../components/SelectionPanel.svelte';
@@ -643,6 +644,12 @@
     focused = null;
   }
 
+  async function setBackup(on) {
+    await db.books.update(bookId, { backup: on });
+    book.backup = on;
+    syncSoon(500);
+  }
+
   async function setTranslateTo(code) {
     const value = code.trim();
     await db.books.update(bookId, { translateTo: value });
@@ -923,6 +930,13 @@
             <input type="checkbox" checked={learning} onchange={(e) => setLearning(e.currentTarget.checked)} />
             Dil öğreniyorum (dokununca çeviri ve kelime listesi)
           </label>
+          <label class="inline">
+            <input type="checkbox" checked={!!book.backup} onchange={(e) => setBackup(e.currentTarget.checked)} />
+            Sunucuda yedekle
+          </label>
+          <span class="muted small">
+            Kapalıyken kitap sunucuda durmaz; yalnızca başka cihaz isterse bir günlüğüne aktarılır.
+          </span>
           {#if learning}
             <label class="translate-to">
               Çeviri dili

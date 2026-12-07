@@ -56,7 +56,7 @@
     try {
       const file = await fetchCatalogBook(book);
       const parsed = await parseFile(file);
-      const id = await saveBook(parsed, language, DEFAULT_WORDS_PER_PAGE, { learning: language.code !== 'tr' });
+      const id = await saveBook(parsed, language, DEFAULT_WORDS_PER_PAGE, { learning: language.code !== 'tr', source: { type: 'gutenberg', id: book.id } });
       syncSoon();
       navigate(`/read/${id}`);
     } catch (err) {

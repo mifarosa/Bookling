@@ -243,3 +243,66 @@ describe('catalog', () => {
     expect((await s.call('GET', '/catalog/search?q=dickens', { token })).status).toBe(502);
   });
 });
+
+describe('book transfers', () => {
+  const put = (s, token, uid, query = '') => s.call('PUT', `/books/${uid}${query}`, { token, raw: Buffer.from('pages') });
+
+  it('relays a book: wanted by one device, uploaded by another, deleted once received', async () => {
+    const s = await setup();
+    const token = await s.signup();
+    await s.call('PUT', '/transfers', { token, body: { device: 'phone', uids: ['b1'] } });
+    expect((await s.call('GET', '/transfers?device=laptop', { token })).json().wanted).toEqual(['b1']);
+    expect((await s.call('GET', '/transfers?device=phone', { token })).json().wanted).toEqual([]); // not its own request
+
+    await put(s, token, 'b1');
+    const listed = (await s.call('GET', '/books', { token })).json().books[0];
+    expect(listed.expiresAt).toBeGreaterThan(Date.now());
+
+    await s.call('POST', '/books/b1/received', { token, body: { device: 'phone' } });
+    expect((await s.call('GET', '/books', { token })).json().books).toEqual([]);
+    expect((await s.call('GET', '/transfers?device=laptop', { token })).json().wanted).toEqual([]);
+  });
+
+  it('keeps the copy until every asking device has it', async () => {
+    const s = await setup();
+    const token = await s.signup();
+    await s.call('PUT', '/transfers', { token, body: { device: 'a', uids: ['b1'] } });
+    await s.call('PUT', '/transfers', { token, body: { device: 'b', uids: ['b1'] } });
+    await put(s, token, 'b1');
+    await s.call('POST', '/books/b1/received', { token, body: { device: 'a' } });
+    expect((await s.call('GET', '/books', { token })).json().books).toHaveLength(1);
+    await s.call('POST', '/books/b1/received', { token, body: { device: 'b' } });
+    expect((await s.call('GET', '/books', { token })).json().books).toHaveLength(0);
+  });
+
+  it('deletes a transfer copy nobody picked up, but leaves the request open', async () => {
+    let t = 1_000_000;
+    const db = openDb(':memory:');
+    const app = createApp({ db, vapid: await ensureVapid(db, 'mailto:t@example.com'), config: { transferHours: 1 }, now: () => t });
+    const call = (m, p, o = {}) =>
+      app.handle({ method: m, path: p, ip: '1.1.1.1', headers: { ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) }, body: Buffer.from(o.raw ?? (o.body ? JSON.stringify(o.body) : '')) });
+    const token = JSON.parse((await call('POST', '/auth/register', { body: { email: 'a@b.co', password: 'password1' } })).body).token;
+    await call('PUT', '/transfers', { token, body: { device: 'phone', uids: ['b1'] } });
+    await call('PUT', '/books/b1', { token, raw: 'pages' });
+    t += 2 * 3_600_000;
+    expect(JSON.parse((await call('GET', '/books', { token })).body).books).toEqual([]);
+    expect(JSON.parse((await call('GET', '/transfers?device=laptop', { token })).body).wanted).toEqual(['b1']);
+  });
+
+  it('never deletes a backup copy on receipt', async () => {
+    const s = await setup();
+    const token = await s.signup();
+    await s.call('PUT', '/transfers', { token, body: { device: 'phone', uids: ['b1'] } });
+    await put(s, token, 'b1', '?keep=1');
+    expect((await s.call('GET', '/books', { token })).json().books[0].expiresAt).toBeNull();
+    await s.call('POST', '/books/b1/received', { token, body: { device: 'phone' } });
+    expect((await s.call('GET', '/books', { token })).json().books).toHaveLength(1);
+  });
+
+  it('validates a wanted list', async () => {
+    const s = await setup();
+    const token = await s.signup();
+    expect((await s.call('PUT', '/transfers', { token, body: { device: '', uids: [] } })).status).toBe(400);
+    expect((await s.call('PUT', '/transfers', { token, body: { device: 'x', uids: 'nope' } })).status).toBe(400);
+  });
+});
