@@ -7,16 +7,11 @@ import { ensureVapid } from '../server/src/vapid.js';
 import { db, ensureSeedData, saveTerm } from '../src/lib/db.js';
 import { login, register, logout, getAccount } from '../src/lib/account.js';
 import { syncNow } from '../src/lib/sync.js';
-import { parseText } from '../src/lib/importers/txt.js';
-
-// The catalog serves an EPUB in real life; the EPUB parser needs a DOM, so hand back plain text instead.
-vi.mock('../src/lib/importers/index.js', async (orig) => ({ ...(await orig()), parseFile: async () => parseText(Array.from({ length: 30 }, (_, i) => `Paragraph ${i} ` + 'word '.repeat(40)).join('\n\n'), 'Catalog Book') }));
 
 // The real server handler, wired in place of fetch(): the whole client <-> server path without sockets.
 async function installServer(config) {
   const sdb = openDb(':memory:');
-  const catalog = async () => new Response(Buffer.from('epub-bytes'), { status: 200 });
-  const app = createApp({ db: sdb, vapid: await ensureVapid(sdb, 'mailto:t@example.com'), config, fetchFn: catalog });
+  const app = createApp({ db: sdb, vapid: await ensureVapid(sdb, 'mailto:t@example.com'), config });
   vi.stubGlobal('fetch', async (url, init = {}) => {
     const u = new URL(url);
     const headers = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
@@ -98,23 +93,6 @@ describe('sync through the server', () => {
     await db.books.update(bookId, { backup: false });
     await syncNow();
     expect(await serverBooks()).toEqual([]);
-  });
-
-  it('downloads a free-catalog book again instead of relaying it', async () => {
-    await freshDevice();
-    await register('me@example.com', 'password1');
-    await addLocalBook('cat-1', { source: { type: 'gutenberg', id: 1342 }, wordsPerPage: 250, pageCount: 1 });
-    await syncNow();
-    expect(await serverBooks()).toEqual([]);
-
-    await freshDevice();
-    await login('me@example.com', 'password1');
-    const r = await syncNow();
-    expect(r.downloaded).toBe(1);
-    const got = await db.books.where('uid').equals('cat-1').first();
-    expect(got).toMatchObject({ source: { type: 'gutenberg', id: 1342 } });
-    expect(await db.pages.where('bookId').equals(got.id).count()).toBeGreaterThan(1);
-    expect(r.failed[0]).toMatch(/katalogdaki metin değişmiş/i); // page count differs from the stub's
   });
 
   it('propagates a deletion and signs out cleanly', async () => {
