@@ -634,16 +634,24 @@
   const sortedHighlights = $derived(
     [...highlights].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex || a.createdAt - b.createdAt)
   );
-  // The log can get long: filter by kind and show it in chunks.
-  const LOG_PAGE = 30;
+  // The log can get long: filter by kind and show it a page at a time.
+  const LOG_PAGE = 20;
   let logKind = $state('all');
-  let logLimit = $state(LOG_PAGE);
+  let logPage = $state(0);
+  let logTop = $state(null);
   const filteredHighlights = $derived(logKind === 'all' ? sortedHighlights : sortedHighlights.filter((h) => h.kind === logKind));
-  const shownHighlights = $derived(filteredHighlights.slice(0, logLimit));
+  const logPages = $derived(Math.max(1, Math.ceil(filteredHighlights.length / LOG_PAGE)));
+  const logPageNow = $derived(Math.min(logPage, logPages - 1)); // deleting the last entry of a page steps back
+  const shownHighlights = $derived(filteredHighlights.slice(logPageNow * LOG_PAGE, (logPageNow + 1) * LOG_PAGE));
   const kindCount = (k) => highlights.filter((h) => h.kind === k).length;
   function setLogKind(k) {
     logKind = k;
-    logLimit = LOG_PAGE;
+    logPage = 0;
+  }
+  async function goLogPage(n) {
+    logPage = Math.min(Math.max(n, 0), logPages - 1);
+    await tick();
+    logTop?.scrollIntoView({ block: 'nearest' });
   }
   const copyAll = () => copyText(filteredHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
 
@@ -726,7 +734,7 @@
             >☰</button
           >
         {/if}
-        <button class="icon" onclick={() => { logLimit = LOG_PAGE; showNotes = true; }} aria-label="Kitap günlüğüm" title="Günlüğüm">
+        <button class="icon" onclick={() => { logPage = 0; showNotes = true; }} aria-label="Kitap günlüğüm" title="Günlüğüm">
           ♥{#if highlights.length}<sup>{highlights.length}</sup>{/if}
         </button>
         <button class="icon" onclick={() => (showAppearance = true)} aria-label="Görünüm ayarları" title="Görünüm"
@@ -904,7 +912,7 @@
   {#if showNotes}
     <Sheet title="Kitap günlüğüm" onclose={() => (showNotes = false)}>
       {#if highlights.length}
-        <div class="log-filter" role="group" aria-label="Türe göre filtrele">
+        <div class="log-filter" bind:this={logTop} role="group" aria-label="Türe göre filtrele">
           <button class:on={logKind === 'all'} onclick={() => setLogKind('all')}>Hepsi {highlights.length}</button>
           {#each [['word', '♥ Kelime'], ['text', '❝ Cümle'], ['paragraph', '¶ Paragraf']] as [k, label]}
             {#if kindCount(k)}<button class:on={logKind === k} onclick={() => setLogKind(k)}>{label} {kindCount(k)}</button>{/if}
@@ -928,10 +936,12 @@
             </li>
           {/each}
         </ul>
-        {#if filteredHighlights.length > shownHighlights.length}
-          <button class="more" onclick={() => (logLimit += LOG_PAGE)}>
-            Daha fazla göster ({filteredHighlights.length - shownHighlights.length})
-          </button>
+        {#if logPages > 1}
+          <nav class="log-pager" aria-label="Günlük sayfaları">
+            <button onclick={() => goLogPage(logPageNow - 1)} disabled={logPageNow === 0} aria-label="Önceki sayfa">‹</button>
+            <span class="muted">Sayfa {logPageNow + 1} / {logPages}</span>
+            <button onclick={() => goLogPage(logPageNow + 1)} disabled={logPageNow >= logPages - 1} aria-label="Sonraki sayfa">›</button>
+          </nav>
         {/if}
         {#if toast}<p class="hint" role="status">{toast}</p>{/if}
       {:else}
@@ -1345,9 +1355,17 @@
     color: var(--accent);
     font-weight: 600;
   }
-  .more {
-    width: 100%;
-    margin-top: 0.5rem;
+  .log-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+    font-size: 0.9rem;
+  }
+  .log-pager button {
+    min-width: 3rem;
+    font-size: 1.2rem;
   }
   .log-item {
     border-bottom: 1px solid var(--border);
