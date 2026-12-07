@@ -634,7 +634,18 @@
   const sortedHighlights = $derived(
     [...highlights].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex || a.createdAt - b.createdAt)
   );
-  const copyAll = () => copyText(sortedHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
+  // The log can get long: filter by kind and show it in chunks.
+  const LOG_PAGE = 30;
+  let logKind = $state('all');
+  let logLimit = $state(LOG_PAGE);
+  const filteredHighlights = $derived(logKind === 'all' ? sortedHighlights : sortedHighlights.filter((h) => h.kind === logKind));
+  const shownHighlights = $derived(filteredHighlights.slice(0, logLimit));
+  const kindCount = (k) => highlights.filter((h) => h.kind === k).length;
+  function setLogKind(k) {
+    logKind = k;
+    logLimit = LOG_PAGE;
+  }
+  const copyAll = () => copyText(filteredHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
 
   async function setLearning(on) {
     await db.books.update(bookId, { learning: on });
@@ -715,7 +726,7 @@
             >☰</button
           >
         {/if}
-        <button class="icon" onclick={() => (showNotes = true)} aria-label="Kitap günlüğüm" title="Günlüğüm">
+        <button class="icon" onclick={() => { logLimit = LOG_PAGE; showNotes = true; }} aria-label="Kitap günlüğüm" title="Günlüğüm">
           ♥{#if highlights.length}<sup>{highlights.length}</sup>{/if}
         </button>
         <button class="icon" onclick={() => (showAppearance = true)} aria-label="Görünüm ayarları" title="Görünüm"
@@ -893,11 +904,17 @@
   {#if showNotes}
     <Sheet title="Kitap günlüğüm" onclose={() => (showNotes = false)}>
       {#if highlights.length}
+        <div class="log-filter" role="group" aria-label="Türe göre filtrele">
+          <button class:on={logKind === 'all'} onclick={() => setLogKind('all')}>Hepsi {highlights.length}</button>
+          {#each [['word', '♥ Kelime'], ['text', '❝ Cümle'], ['paragraph', '¶ Paragraf']] as [k, label]}
+            {#if kindCount(k)}<button class:on={logKind === k} onclick={() => setLogKind(k)}>{label} {kindCount(k)}</button>{/if}
+          {/each}
+        </div>
         <div class="row log-actions">
-          <button onclick={copyAll}>📋 Hepsini kopyala</button>
+          <button onclick={copyAll}>📋 {logKind === 'all' ? 'Hepsini' : 'Bu listeyi'} kopyala</button>
         </div>
         <ul class="list">
-          {#each sortedHighlights as h (h.id)}
+          {#each shownHighlights as h (h.id)}
             <li class="log-item">
               <button class="list-row note-row" onclick={() => jumpToNote(h)} title="Kitapta göster">
                 <span class="quote"><span class="kind" aria-hidden="true">{KIND_ICON[h.kind]}</span> {h.quote}</span>
@@ -911,6 +928,11 @@
             </li>
           {/each}
         </ul>
+        {#if filteredHighlights.length > shownHighlights.length}
+          <button class="more" onclick={() => (logLimit += LOG_PAGE)}>
+            Daha fazla göster ({filteredHighlights.length - shownHighlights.length})
+          </button>
+        {/if}
         {#if toast}<p class="hint" role="status">{toast}</p>{/if}
       {:else}
         <p class="muted">
@@ -1164,7 +1186,33 @@
     right: -0.1rem;
     top: 0.1em;
     font-size: 0.7em;
-    opacity: 0.75;
+    opacity: 0.6;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+  }
+  /* The paragraph you picked: its heart stands out. */
+  .para.has-note.focused::after {
+    opacity: 1;
+    font-size: 1.05em;
+    right: 0;
+    top: 0;
+    animation: heart-pop 0.35s ease;
+    text-shadow: 0 0 0.6em color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  @keyframes heart-pop {
+    0% {
+      transform: scale(0.6);
+    }
+    60% {
+      transform: scale(1.35);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .para.has-note.focused::after {
+      animation: none;
+    }
   }
   .img-block {
     margin: 1.2em 0;
@@ -1280,6 +1328,26 @@
   }
   .log-actions {
     margin-bottom: 0.5rem;
+  }
+  .log-filter {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.5rem;
+  }
+  .log-filter button {
+    padding: 0.3rem 0.7rem;
+    border-radius: 999px;
+    font-size: 0.85rem;
+  }
+  .log-filter button.on {
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .more {
+    width: 100%;
+    margin-top: 0.5rem;
   }
   .log-item {
     border-bottom: 1px solid var(--border);
