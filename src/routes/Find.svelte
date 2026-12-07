@@ -29,7 +29,6 @@
     if (q.length < 2) return;
     searched = q;
     error = '';
-    if (!signedIn) return;
     busy = true;
     results = null;
     try {
@@ -78,38 +77,41 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
   {#if searched}
-    {#if signedIn}
-      <section class="card">
-        <h2>Ücretsiz kitaplar</h2>
-        {#if results === null && busy}
-          <p class="muted" role="status">Aranıyor…</p>
-        {:else if results?.length}
-          <ul class="results">
-            {#each results as b (b.id)}
-              <li>
-                {#if b.cover}<img src={b.cover} alt="" loading="lazy" />{:else}<span class="no-cover" aria-hidden="true">📕</span>{/if}
-                <div class="info">
-                  <strong>{b.title}</strong>
-                  <span class="muted small">{b.authors.join(', ') || 'Bilinmeyen yazar'} · {b.languages.join(', ').toUpperCase()}</span>
-                </div>
+    <section class="card">
+      <h2>Ücretsiz kitaplar</h2>
+      {#if busy}
+        <p class="muted" role="status">Aranıyor…</p>
+      {:else if results?.length}
+        <ul class="results">
+          {#each results as b (b.id)}
+            <li>
+              {#if b.cover}<img src={b.cover} alt="" loading="lazy" />{:else}<span class="no-cover" aria-hidden="true">📕</span>{/if}
+              <div class="info">
+                <strong>{b.title}</strong>
+                <span class="muted small">{b.authors.join(', ') || 'Bilinmeyen yazar'} · {b.languages.join(', ').toUpperCase()}</span>
+              </div>
+              {#if signedIn}
                 <button class="primary" onclick={() => add(b)} disabled={adding !== null}>
                   {adding === b.id ? 'Ekleniyor…' : 'Kitaplığa ekle'}
                 </button>
-              </li>
-            {/each}
-          </ul>
-        {:else if results}
-          <p class="muted">“{searched}” için ücretsiz bir kitap bulunamadı. Aşağıdaki sitelerde aramayı dene.</p>
+              {:else}
+                <a class="button" href={`https://www.gutenberg.org/ebooks/${b.id}`} target="_blank" rel="noopener">Aç ↗</a>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+        {#if !signedIn}
+          <p class="hint">
+            EPUB'u açılan sayfadan indirip <a href="#/import">Kitap ekle</a> ile ekleyebilirsin. Tek dokunuşla eklemek için
+            <a href="#/settings">Ayarlar</a>'dan sunucuna giriş yap.
+          </p>
         {/if}
-      </section>
-    {:else}
-      <section class="card">
-        <p class="muted">
-          Tek dokunuşla kitaplığına eklemek için <a href="#/settings">Ayarlar</a>'dan sunucuna giriş yap. Giriş yapmadan
-          aşağıdaki sitelerde arayıp indirdiğin EPUB'u <a href="#/import">Kitap ekle</a> ile açabilirsin.
-        </p>
-      </section>
-    {/if}
+      {:else if results}
+        <p class="muted">“{searched}” için ücretsiz bir kitap bulunamadı. Aşağıdaki sitelerde aramayı dene.</p>
+      {:else if !error}
+        <p class="muted">Sonuç alınamadı. Aşağıdaki sitelerde aramayı dene.</p>
+      {/if}
+    </section>
   {/if}
 
   <section class="card links">

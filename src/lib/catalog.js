@@ -7,10 +7,48 @@ import { apiFetch, isLoggedIn } from './account.js';
 
 export const catalogAvailable = isLoggedIn;
 
+const GUTENDEX = 'https://gutendex.com/books/';
+
+function trim(b) {
+  return {
+    id: b.id,
+    title: b.title,
+    authors: (b.authors ?? []).map((a) => a.name),
+    languages: b.languages ?? [],
+    downloads: b.download_count ?? 0,
+    cover: b.formats?.['image/jpeg'] ?? ''
+  };
+}
+
+/** Straight from the public catalog (works without an account, as long as the catalog allows browsers). */
+async function searchDirect(query, lang) {
+  const params = new URLSearchParams({ search: query });
+  if (lang) params.set('languages', lang);
+  let res;
+  try {
+    res = await fetch(`${GUTENDEX}?${params}`);
+  } catch {
+    throw new Error('Katalog şu an yanıt vermiyor.');
+  }
+  if (!res.ok) throw new Error('Katalog şu an yanıt vermiyor.');
+  return (await res.json()).results.filter((b) => b.formats?.['application/epub+zip']).slice(0, 24).map(trim);
+}
+
+/**
+ * Searches free books. Signed-in users go through their Bookling server (cached, and the same place the
+ * book is added from); if that fails, or without an account, the browser asks the catalog itself.
+ */
 export async function searchCatalog(query, lang) {
-  const params = new URLSearchParams({ q: query });
-  if (lang) params.set('lang', lang);
-  return (await (await apiFetch(`/catalog/search?${params}`)).json()).results;
+  if (await isLoggedIn()) {
+    try {
+      const params = new URLSearchParams({ q: query });
+      if (lang) params.set('lang', lang);
+      return (await (await apiFetch(`/catalog/search?${params}`)).json()).results;
+    } catch {
+      // Fall through to the direct search below.
+    }
+  }
+  return searchDirect(query, lang);
 }
 
 /** Downloads a catalog book as a File the normal importer understands. */
