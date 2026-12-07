@@ -3,13 +3,15 @@
   import { SvelteMap } from 'svelte/reactivity';
   import {
     db,
-    deleteNote,
+    addHighlight,
     forgetTerm,
+    formatHighlight,
+    highlightsForBook,
     loadTermMap,
     normalizeTerm,
-    notesForBook,
-    saveNote,
+    removeHighlight,
     saveTerm,
+    updateHighlightNote,
     setResumeAnchor,
     clearResumeAnchor,
     STATUS
@@ -59,7 +61,10 @@
   let phraseSelection = $state(''); // the text shown in SelectionPanel, once the user taps "Çevir"
   let selFab = $state(null); // { text, x, y, bottom } — floating "Çevir" button for an active text selection
   let selectionTimer;
-  let focused = $state(null); // { pi, bi } paragraph whose actions are open
+  // What the action bar is about: { pi, bi, kind: 'word' | 'text' | 'paragraph', quote? } (quote only for word/text)
+  let focused = $state(null);
+  let toast = $state('');
+  let toastTimer;
   let noteEditing = $state(false);
   let noteDraft = $state('');
   let showToc = $state(false);
@@ -68,7 +73,7 @@
   let finished = $state(null); // { seconds, learned, words } once the last page is done
   let timer = null;
   const terms = new SvelteMap();
-  let allNotes = $state([]);
+  let highlights = $state([]);
 
   const code = $derived(language?.code || undefined);
   const rtl = $derived(!!language?.rightToLeft);
@@ -87,7 +92,14 @@
   }
 
   const blocks = $derived(sectionPages.flatMap((pg) => pg.paragraphs.map((p, bi) => makeBlock(pg.index, bi, p))));
-  const noteMap = $derived(new Map(allNotes.map((n) => [`${n.pageIndex}:${n.paragraphIndex}`, n])));
+  const hlParas = $derived(new Set(highlights.map((h) => `${h.pageIndex}:${h.paragraphIndex}`)));
+  // Liked single words get an underline in the text itself.
+  const likedWords = $derived(
+    new Set(highlights.filter((h) => h.kind === 'word').map((h) => `${h.pageIndex}:${h.paragraphIndex}:${h.quote.toLowerCase()}`))
+  );
+  // Books default to language-learning mode; a book can switch it off and just be read.
+  const learning = $derived(book?.learning !== false);
+  const readingLanguage = $derived(language ? { ...language, translateTo: book?.translateTo || language.translateTo } : language);
 
   const isLast = $derived(sections.length > 0 && secIndex >= sections.length - 1 && sub >= subCount - 1);
   const isFirst = $derived(secIndex === 0 && sub === 0);
@@ -108,7 +120,7 @@
       if (!book) throw new Error('Kitap bulunamadı.');
       language = await db.languages.get(book.languageId);
       for (const [k, v] of await loadTermMap(book.languageId)) terms.set(k, v);
-      allNotes = await notesForBook(bookId);
+      highlights = await highlightsForBook(bookId);
 
       const [fs, ff, rt, ls] = await Promise.all([
         db.settings.get('fontSize'),
@@ -145,6 +157,7 @@
     timer?.stop();
     resizeObserver?.disconnect();
     clearTimeout(selectionTimer);
+    clearTimeout(toastTimer);
   });
 
   // ---- layout -------------------------------------------------------------------------------
@@ -342,6 +355,15 @@
   function select(token, e) {
     e?.stopPropagation();
     if (hasActiveSelection()) return; // this click is the tail of a sentence drag-select, not a tap
+    if (!learning) {
+      // Not studying this book: a tapped word can be liked / noted / copied, nothing else.
+      const para = e?.currentTarget?.closest?.('[data-pi]');
+      if (!para) return;
+      focused = { pi: Number(para.dataset.pi), bi: Number(para.dataset.bi), kind: 'word', quote: token.text };
+      selected = null;
+      phraseSelection = '';
+      return;
+    }
     const rect = e?.currentTarget?.getBoundingClientRect?.();
     phraseSelection = '';
     focused = null;
@@ -364,7 +386,8 @@
       selected = null;
       phraseSelection = '';
       shiftY = 0;
-      focused = focused?.pi === pi && focused?.bi === bi ? null : { pi, bi };
+      const same = focused?.kind === 'paragraph' && focused.pi === pi && focused.bi === bi;
+      focused = same ? null : { pi, bi, kind: 'paragraph' };
     }
   }
 
@@ -403,7 +426,10 @@
         selFab = null;
         return;
       }
+      const para = (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement)?.closest?.('[data-pi]');
       selFab = {
+        pi: para ? Number(para.dataset.pi) : null,
+        bi: para ? Number(para.dataset.bi) : null,
         text,
         x: Math.min(Math.max(rect.left + rect.width / 2, 70), window.innerWidth - 70),
         y: Math.max(rect.top - 44, 8),
@@ -419,6 +445,18 @@
     selected = null;
     selFab = null;
     window.getSelection()?.removeAllRanges();
+  }
+
+  /** "Kaydet" on a selection: the sentence/phrase goes straight to the book's log. */
+  async function saveSelection() {
+    if (!selFab || selFab.pi == null) return;
+    const { pi, bi, text } = selFab;
+    selFab = null;
+    window.getSelection()?.removeAllRanges();
+    selected = null;
+    phraseSelection = '';
+    focused = { pi, bi, kind: 'text', quote: text };
+    await like();
   }
 
   async function save(fields) {
@@ -502,9 +540,12 @@
   // ---- bookmarks and notes -------------------------------------------------------------------
 
   const focusedBlock = $derived(focused ? blocks.find((b) => b.pi === focused.pi && b.bi === focused.bi) : null);
-  const focusedNote = $derived(focused ? noteMap.get(`${focused.pi}:${focused.bi}`) : null);
+  const focusedQuote = $derived(focused?.kind === 'paragraph' ? quoteOf(focusedBlock) : (focused?.quote ?? ''));
+  const focusedHighlight = $derived(
+    focused ? highlights.find((h) => h.pageIndex === focused.pi && h.paragraphIndex === focused.bi && h.kind === focused.kind && h.quote === focusedQuote) : null
+  );
   const focusedBookmarked = $derived(
-    !!focused && book?.resumeAnchor?.page === focused.pi && book?.resumeAnchor?.paragraph === focused.bi
+    focused?.kind === 'paragraph' && book?.resumeAnchor?.page === focused.pi && book?.resumeAnchor?.paragraph === focused.bi
   );
 
   async function toggleBookmark() {
@@ -519,40 +560,93 @@
     focused = null;
   }
 
-  function excerptOf(block) {
-    if (!block || block.kind === 'image') return '[görsel]';
-    return block.tokens
-      .map((t) => t.text)
-      .join('')
-      .slice(0, 140);
+  /** The full text of a paragraph block, as a reader would copy it. */
+  function quoteOf(block) {
+    if (!block || block.kind === 'image') return '';
+    return block.tokens.map((t) => t.text).join('').trim();
   }
 
-  function openNote() {
-    noteDraft = focusedNote?.text ?? '';
+  function flash(message) {
+    toast = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ''), 1800);
+  }
+
+  /** Saves the focused word / sentence / paragraph to the log (or takes it out again). */
+  async function like() {
+    if (!focused || !focusedQuote) return;
+    const existing = focusedHighlight;
+    if (existing) {
+      await removeHighlight(existing.id);
+      highlights = highlights.filter((h) => h.id !== existing.id);
+      return;
+    }
+    const row = await addHighlight(bookId, { pageIndex: focused.pi, paragraphIndex: focused.bi, kind: focused.kind, quote: focusedQuote });
+    highlights = [...highlights, row];
+    flash('Günlüğe eklendi ♥');
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash('Kopyalandı ✓');
+    } catch {
+      flash('Kopyalanamadı; metni elle seçip kopyala.');
+    }
+  }
+
+  const copyFocused = () => copyText(formatHighlight({ quote: focusedQuote, text: focusedHighlight?.text }, book));
+
+  async function shareHighlight(h) {
+    const text = formatHighlight(h, book);
+    if (navigator.share) {
+      try {
+        await navigator.share({ text });
+      } catch {
+        // The user closed the share sheet.
+      }
+    } else await copyText(text);
+  }
+
+  async function openNote() {
+    if (!focusedHighlight) await like();
+    noteDraft = focusedHighlight?.text ?? '';
     noteEditing = true;
   }
 
   async function saveNoteDraft() {
-    const { pi, bi } = focused;
-    const text = noteDraft.trim();
-    if (!text) {
-      await removeNote();
-      return;
+    const h = focusedHighlight;
+    if (h) {
+      const row = await updateHighlightNote(h.id, noteDraft);
+      highlights = highlights.map((x) => (x.id === row.id ? row : x));
     }
-    const row = await saveNote(bookId, pi, bi, excerptOf(focusedBlock), text);
-    allNotes = [...allNotes.filter((n) => !(n.pageIndex === pi && n.paragraphIndex === bi)), row];
     noteEditing = false;
     focused = null;
   }
 
-  async function removeNote() {
-    const row = focusedNote;
-    if (row) {
-      await deleteNote(row.id);
-      allNotes = allNotes.filter((n) => n.id !== row.id);
-    }
-    noteEditing = false;
+  async function deleteHighlight(h) {
+    await removeHighlight(h.id);
+    highlights = highlights.filter((x) => x.id !== h.id);
+  }
+
+  const KIND_ICON = { word: '♥', text: '❝', paragraph: '¶' };
+  const sortedHighlights = $derived(
+    [...highlights].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex || a.createdAt - b.createdAt)
+  );
+  const copyAll = () => copyText(sortedHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
+
+  async function setLearning(on) {
+    await db.books.update(bookId, { learning: on });
+    book.learning = on;
+    selected = null;
+    phraseSelection = '';
     focused = null;
+  }
+
+  async function setTranslateTo(code) {
+    const value = code.trim();
+    await db.books.update(bookId, { translateTo: value });
+    book.translateTo = value;
   }
 
   async function jumpToNote(note) {
@@ -614,8 +708,8 @@
             >☰</button
           >
         {/if}
-        <button class="icon" onclick={() => (showNotes = true)} aria-label="Notlarım" title="Notlarım">
-          📝{#if allNotes.length}<sup>{allNotes.length}</sup>{/if}
+        <button class="icon" onclick={() => (showNotes = true)} aria-label="Kitap günlüğüm" title="Günlüğüm">
+          ♥{#if highlights.length}<sup>{highlights.length}</sup>{/if}
         </button>
         <button class="icon" onclick={() => (showAppearance = true)} aria-label="Görünüm ayarları" title="Görünüm"
           >Aa</button
@@ -649,7 +743,7 @@
               data-pi={block.pi}
               data-bi={block.bi}
               class:bookmarked
-              class:has-note={noteMap.has(`${block.pi}:${block.bi}`)}
+              class:has-note={hlParas.has(`${block.pi}:${block.bi}`)}
               class:focused={focused?.pi === block.pi && focused?.bi === block.bi}
             >
               {#if block.kind === 'image'}
@@ -662,7 +756,8 @@
                     {#if t.isWord}<span
                         class="w"
                         class:sel={selected?.key === t.key}
-                        data-s={statusOf(t.key)}
+                        class:liked={likedWords.has(`${block.pi}:${block.bi}:${t.text.toLowerCase()}`)}
+                        data-s={learning ? statusOf(t.key) : undefined}
                         role="button"
                         tabindex="-1"
                         onclick={(e) => select(t, e)}
@@ -676,14 +771,27 @@
         </article>
 
         {#if focused && !noteEditing}
-          <div class="para-bar" role="toolbar" aria-label="Paragraf işlemleri">
-            <button class:on={focusedBookmarked} onclick={toggleBookmark}>
-              📍 {focusedBookmarked ? 'İşareti kaldır' : 'Kaldığım yer'}
+          <div class="para-bar" role="toolbar" aria-label="Alıntı işlemleri">
+            {#if focused.kind !== 'paragraph'}
+              <span class="bar-quote" title={focusedQuote}>“{focusedQuote.length > 28 ? focusedQuote.slice(0, 28) + '…' : focusedQuote}”</span>
+            {/if}
+            <button class:on={!!focusedHighlight} onclick={like} aria-pressed={!!focusedHighlight}>
+              {focusedHighlight ? '♥ Kaydedildi' : '♡ Beğendim'}
             </button>
-            <button class:on={!!focusedNote} onclick={openNote}>📝 {focusedNote ? 'Notu düzenle' : 'Not ekle'}</button>
+            <button class:on={!!focusedHighlight?.text} onclick={openNote}>📝 {focusedHighlight?.text ? 'Notu düzenle' : 'Not'}</button>
+            <button onclick={copyFocused}>📋 Kopyala</button>
+            {#if focused.kind !== 'paragraph'}
+              <button onclick={() => (focused = { pi: focused.pi, bi: focused.bi, kind: 'paragraph' })}>¶ Paragraf</button>
+            {/if}
+            {#if focused.kind === 'paragraph'}
+              <button class:on={focusedBookmarked} onclick={toggleBookmark}>
+                📍 {focusedBookmarked ? 'İşareti kaldır' : 'Kaldığım yer'}
+              </button>
+            {/if}
             <button class="ghost" onclick={() => (focused = null)} aria-label="Kapat">✕</button>
           </div>
         {/if}
+        {#if toast}<div class="toast" role="status">{toast}</div>{/if}
       </div>
 
       <footer>
@@ -704,7 +812,7 @@
     {#if selected}
       <div class="side">
         <TermPanel
-          {language}
+          language={readingLanguage}
           word={selected.word}
           term={terms.get(selected.key)}
           onsave={save}
@@ -714,29 +822,25 @@
       </div>
     {:else if phraseSelection}
       <div class="side">
-        <SelectionPanel {language} text={phraseSelection} onclose={() => (phraseSelection = '')} />
+        <SelectionPanel language={readingLanguage} text={phraseSelection} onclose={() => (phraseSelection = '')} />
       </div>
     {/if}
   </div>
 
   {#if selFab}
-    <button
-      class="translate-fab"
-      style="left: {selFab.x}px; top: {selFab.y}px;"
-      onclick={openSelectionTranslate}
-    >
-      🌐 Çevir
-    </button>
+    <div class="translate-fab" style="left: {selFab.x}px; top: {selFab.y}px;">
+      {#if learning}<button onclick={openSelectionTranslate}>🌐 Çevir</button>{/if}
+      {#if selFab.pi != null}<button onclick={saveSelection}>♡ Kaydet</button>{/if}
+    </div>
   {/if}
 
   {#if noteEditing}
-    <Sheet title={focusedNote ? 'Notu düzenle' : 'Not ekle'} onclose={() => (noteEditing = false)}>
+    <Sheet title="Not" onclose={() => (noteEditing = false)}>
       <div class="note-form">
-        {#if focusedBlock}<p class="excerpt muted">{excerptOf(focusedBlock)}</p>{/if}
+        {#if focusedQuote}<p class="excerpt muted">“{focusedQuote}”</p>{/if}
         <textarea bind:value={noteDraft} rows="4" placeholder="Bu bölümle ilgili notun…"></textarea>
         <div class="row">
           <button class="primary" onclick={saveNoteDraft}>Kaydet</button>
-          {#if focusedNote}<button class="danger" onclick={removeNote}>Notu sil</button>{/if}
           <button onclick={() => (noteEditing = false)}>Vazgeç</button>
         </div>
       </div>
@@ -780,20 +884,32 @@
   {/if}
 
   {#if showNotes}
-    <Sheet title="Notlarım" onclose={() => (showNotes = false)}>
-      {#if allNotes.length}
+    <Sheet title="Kitap günlüğüm" onclose={() => (showNotes = false)}>
+      {#if highlights.length}
+        <div class="row log-actions">
+          <button onclick={copyAll}>📋 Hepsini kopyala</button>
+        </div>
         <ul class="list">
-          {#each [...allNotes].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex) as n (n.id)}
-            <li>
-              <button class="list-row note-row" onclick={() => jumpToNote(n)}>
-                <span class="excerpt muted">{n.excerpt}</span>
-                <span class="note-text">{n.text}</span>
+          {#each sortedHighlights as h (h.id)}
+            <li class="log-item">
+              <button class="list-row note-row" onclick={() => jumpToNote(h)} title="Kitapta göster">
+                <span class="quote"><span class="kind" aria-hidden="true">{KIND_ICON[h.kind]}</span> {h.quote}</span>
+                {#if h.text}<span class="note-text">📝 {h.text}</span>{/if}
               </button>
+              <div class="log-tools">
+                <button class="ghost" onclick={() => copyText(formatHighlight(h, book))}>Kopyala</button>
+                <button class="ghost" onclick={() => shareHighlight(h)}>Paylaş</button>
+                <button class="ghost" onclick={() => deleteHighlight(h)}>Sil</button>
+              </div>
             </li>
           {/each}
         </ul>
+        {#if toast}<p class="hint" role="status">{toast}</p>{/if}
       {:else}
-        <p class="muted">Henüz not eklemedin. Bir paragrafa dokunup "Not ekle"yi seç.</p>
+        <p class="muted">
+          Henüz bir şey kaydetmedin. Bir kelimeye, cümleye ya da paragrafa dokunup <strong>♡ Beğendim</strong>'i seç; burada
+          toplanır, kopyalayıp paylaşabilirsin.
+        </p>
       {/if}
     </Sheet>
   {/if}
@@ -801,6 +917,24 @@
   {#if showAppearance}
     <Sheet title="Görünüm" onclose={() => (showAppearance = false)}>
       <div class="appearance">
+        <div class="group">
+          <span class="muted small">Bu kitap</span>
+          <label class="inline">
+            <input type="checkbox" checked={learning} onchange={(e) => setLearning(e.currentTarget.checked)} />
+            Dil öğreniyorum (dokununca çeviri ve kelime listesi)
+          </label>
+          {#if learning}
+            <label class="translate-to">
+              Çeviri dili
+              <input
+                value={book.translateTo ?? language?.translateTo ?? ''}
+                placeholder="tr"
+                maxlength="12"
+                onchange={(e) => setTranslateTo(e.currentTarget.value)}
+              />
+            </label>
+          {/if}
+        </div>
         <div class="group">
           <span class="muted small">Yazı boyutu</span>
           <div class="row">
@@ -1010,7 +1144,8 @@
     background: var(--accent);
   }
   .para.has-note::after {
-    content: '📝';
+    content: '♥';
+    color: var(--accent);
     position: absolute;
     right: -0.1rem;
     top: 0.1em;
@@ -1037,6 +1172,10 @@
     transform: translateX(-50%);
     z-index: 4;
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: max-content;
+    max-width: calc(100% - 1rem);
     gap: 0.35rem;
     padding: 0.4rem;
     background: var(--surface);
@@ -1075,17 +1214,78 @@
     position: fixed;
     z-index: 25;
     transform: translate(-50%, -100%);
+    display: flex;
     background: var(--accent);
+    border-radius: 999px;
+    box-shadow: 0 4px 14px rgb(0 0 0 / 0.25);
+    overflow: hidden;
+  }
+  .translate-fab button {
+    background: transparent;
     color: var(--accent-text);
     border: none;
     padding: 0.5rem 0.9rem;
-    border-radius: 999px;
     font-size: 0.85rem;
     font-weight: 600;
     font-family: var(--ui-font);
-    box-shadow: 0 4px 14px rgb(0 0 0 / 0.25);
     white-space: nowrap;
     cursor: pointer;
+  }
+  .translate-fab button + button {
+    border-inline-start: 1px solid rgb(255 255 255 / 0.35);
+  }
+  .w.liked {
+    text-decoration: underline;
+    text-decoration-color: var(--accent);
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.18em;
+  }
+  .bar-quote {
+    align-self: center;
+    flex-basis: 100%;
+    text-align: center;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0 0.3rem;
+    color: var(--muted);
+  }
+  .toast {
+    position: absolute;
+    left: 50%;
+    top: 0.75rem;
+    transform: translateX(-50%);
+    z-index: 5;
+    padding: 0.45rem 0.9rem;
+    border-radius: 999px;
+    background: var(--text);
+    color: var(--bg);
+    font-family: var(--ui-font);
+    font-size: 0.85rem;
+    white-space: nowrap;
+  }
+  .log-actions {
+    margin-bottom: 0.5rem;
+  }
+  .log-item {
+    border-bottom: 1px solid var(--border);
+  }
+  .log-tools {
+    display: flex;
+    gap: 0.25rem;
+    padding: 0 0.5rem 0.4rem;
+    font-size: 0.85rem;
+  }
+  .quote {
+    font-size: 0.95rem;
+    font-style: italic;
+  }
+  .kind {
+    color: var(--accent);
+    font-style: normal;
+  }
+  .translate-to input {
+    max-width: 8rem;
   }
   footer {
     position: sticky;

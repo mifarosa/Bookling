@@ -36,7 +36,7 @@ describe('mergeStates', () => {
     const b = {
       ...emptyState(),
       books: [book('x'), book('y')],
-      notes: [{ bookUid: 'x', pageIndex: 0, paragraphIndex: 0, text: 'n', updatedAt: 1 }]
+      notes: [{ uid: 'n1', bookUid: 'x', pageIndex: 0, paragraphIndex: 0, text: 'n', updatedAt: 1 }]
     };
     const m = mergeStates(a, b);
     expect(m.books.map((x) => x.uid)).toEqual(['y']);
@@ -60,6 +60,19 @@ describe('mergeStates', () => {
     expect(fingerprint(mergeStates(a, b))).toBe(fingerprint(mergeStates(b, a)));
     const once = mergeStates(a, b);
     expect(fingerprint(mergeStates(once, b))).toBe(fingerprint(once));
+  });
+});
+
+describe('highlights', () => {
+  const hl = (uid, updatedAt, over = {}) => ({ uid, bookUid: 'x', pageIndex: 0, paragraphIndex: 0, kind: 'word', quote: 'q', text: '', updatedAt, ...over });
+
+  it('keeps several per paragraph, newest edit wins, deletions stick', () => {
+    const a = { ...emptyState(), books: [book('x')], notes: [hl('a', 1), hl('b', 5, { text: 'old' })] };
+    const b = { ...emptyState(), books: [book('x')], notes: [hl('b', 9, { text: 'new' }), hl('c', 2)], deletedNotes: ['a'] };
+    const m = mergeStates(a, b);
+    expect(m.notes.map((n) => n.uid).sort()).toEqual(['b', 'c']);
+    expect(m.notes.find((n) => n.uid === 'b').text).toBe('new');
+    expect(fingerprint(mergeStates(m, a))).toBe(fingerprint(m));
   });
 });
 

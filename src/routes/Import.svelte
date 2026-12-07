@@ -10,6 +10,7 @@
   let languages = $state([]);
   let languageId = $state(null);
   let wordsPerPage = $state(DEFAULT_WORDS_PER_PAGE);
+  let learning = $state(true);
   let file = $state(null);
   let title = $state('');
   let text = $state('');
@@ -65,7 +66,7 @@
         throw new Error('Bir dosya seç ya da metin yapıştır.');
       }
       await db.settings.put({ key: 'lastLanguageId', value: language.id });
-      const id = await saveBook(parsed, language, Number(wordsPerPage) || DEFAULT_WORDS_PER_PAGE);
+      const id = await saveBook(parsed, language, Number(wordsPerPage) || DEFAULT_WORDS_PER_PAGE, { learning });
       navigate(`/read/${id}`);
     } catch (err) {
       error = err.message || String(err);
@@ -137,6 +138,11 @@
         <span class="hint">Küçük sayı = daha kısa sayfalar. Telefon için 200–300 rahat okunur.</span>
       </label>
     </details>
+
+    <label class="inline">
+      <input type="checkbox" bind:checked={learning} />
+      Dil öğrenmek için okuyorum (dokununca çeviri ve kelime listesi)
+    </label>
 
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 

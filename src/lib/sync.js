@@ -16,11 +16,11 @@ import { apiFetch, isLoggedIn } from './account.js';
 // ---------------------------------------------------------------------------------------------
 
 export function emptyState() {
-  return { v: 1, languages: [], terms: [], books: [], notes: [], readingLog: [], deletedBookUids: [], deletedTerms: {} };
+  return { v: 1, languages: [], terms: [], books: [], notes: [], readingLog: [], deletedBookUids: [], deletedTerms: {}, deletedNotes: [] };
 }
 
 const termKey = (t) => `${t.lang}|${t.text}`;
-const noteKey = (n) => `${n.bookUid}|${n.pageIndex}|${n.paragraphIndex}`;
+const noteKey = (n) => n.uid;
 
 function newest(a, b, field = 'updatedAt') {
   return (b[field] ?? 0) > (a[field] ?? 0) ? b : a;
@@ -29,6 +29,8 @@ function newest(a, b, field = 'updatedAt') {
 /** One canonical shape per book, so merging is idempotent. */
 function normBook(b) {
   const out = { ...b, readSeconds: b.readSeconds ?? 0, resumeAnchor: b.resumeAnchor ?? null };
+  if (out.learning === undefined) delete out.learning;
+  if (!out.translateTo) delete out.translateTo;
   if (out.finishedAt) out.finishedAt = Number(out.finishedAt);
   else delete out.finishedAt;
   return out;
@@ -40,6 +42,8 @@ export function mergeStates(local = emptyState(), remote = emptyState()) {
 
   // Deletions first: they filter everything else.
   out.deletedBookUids = [...new Set([...(local.deletedBookUids ?? []), ...(remote.deletedBookUids ?? [])])];
+  out.deletedNotes = [...new Set([...(local.deletedNotes ?? []), ...(remote.deletedNotes ?? [])])];
+  const deadNotes = new Set(out.deletedNotes);
   const deadBooks = new Set(out.deletedBookUids);
   for (const src of [local.deletedTerms ?? {}, remote.deletedTerms ?? {}]) {
     for (const [k, ts] of Object.entries(src)) out.deletedTerms[k] = Math.max(out.deletedTerms[k] ?? 0, ts);
@@ -74,6 +78,8 @@ export function mergeStates(local = emptyState(), remote = emptyState()) {
         currentPage: latest.currentPage,
         resumeAnchor: latest.resumeAnchor ?? null,
         lastOpenedAt: latest.lastOpenedAt,
+        learning: latest.learning,
+        translateTo: latest.translateTo,
         finishedAt: Math.max(prev.finishedAt ?? 0, b.finishedAt ?? 0),
         readSeconds: Math.max(prev.readSeconds ?? 0, b.readSeconds ?? 0)
       })
@@ -83,7 +89,7 @@ export function mergeStates(local = emptyState(), remote = emptyState()) {
 
   const notes = new Map();
   for (const n of [...(local.notes ?? []), ...(remote.notes ?? [])]) {
-    if (deadBooks.has(n.bookUid)) continue;
+    if (deadBooks.has(n.bookUid) || deadNotes.has(n.uid)) continue;
     const k = noteKey(n);
     notes.set(k, notes.has(k) ? newest(notes.get(k), n) : n);
   }
@@ -112,6 +118,7 @@ export function fingerprint(state) {
     notes: sorted(state.notes, noteKey),
     readingLog: sorted(state.readingLog, (r) => r.key),
     deletedBookUids: [...state.deletedBookUids].sort(),
+    deletedNotes: [...(state.deletedNotes ?? [])].sort(),
     deletedTerms: Object.fromEntries(Object.entries(state.deletedTerms).sort())
   });
 }
@@ -121,14 +128,15 @@ export function fingerprint(state) {
 // ---------------------------------------------------------------------------------------------
 
 export async function exportState() {
-  const [languages, terms, books, notes, readingLog, dead, deadTerms] = await Promise.all([
+  const [languages, terms, books, notes, readingLog, dead, deadTerms, deadNotes] = await Promise.all([
     db.languages.toArray(),
     db.terms.toArray(),
     db.books.toArray(),
     db.notes.toArray(),
     db.readingLog.toArray(),
     db.settings.get('deletedBookUids'),
-    db.settings.get('deletedTerms')
+    db.settings.get('deletedTerms'),
+    db.settings.get('deletedNotes')
   ]);
   const langName = new Map(languages.map((l) => [l.id, l.name]));
   const bookUid = new Map(books.map((b) => [b.id, b.uid]));
@@ -164,22 +172,27 @@ export async function exportState() {
         createdAt: b.createdAt ?? 0,
         lastOpenedAt: b.lastOpenedAt ?? 0,
         finishedAt: b.finishedAt,
-        readSeconds: b.readSeconds ?? 0
+        readSeconds: b.readSeconds ?? 0,
+        learning: b.learning,
+        translateTo: b.translateTo
       })),
     notes: notes
-      .filter((n) => bookUid.has(n.bookId))
+      .filter((n) => n.uid && bookUid.has(n.bookId))
       .map((n) => ({
+        uid: n.uid,
         bookUid: bookUid.get(n.bookId),
         pageIndex: n.pageIndex,
         paragraphIndex: n.paragraphIndex,
-        excerpt: n.excerpt,
-        text: n.text,
+        kind: n.kind,
+        quote: n.quote,
+        text: n.text ?? '',
         createdAt: n.createdAt ?? 0,
         updatedAt: n.updatedAt ?? 0
       })),
     readingLog: readingLog.map(({ key, date, device, seconds, pages }) => ({ key, date, device, seconds, pages })),
     deletedBookUids: dead?.value ?? [],
-    deletedTerms: deadTerms?.value ?? {}
+    deletedTerms: deadTerms?.value ?? {},
+    deletedNotes: Object.keys(deadNotes?.value ?? {})
   };
 }
 
@@ -239,19 +252,20 @@ export async function applyState(merged) {
           resumeAnchor: b.resumeAnchor ?? null,
           lastOpenedAt: b.lastOpenedAt,
           finishedAt: b.finishedAt,
-          readSeconds: b.readSeconds
+          readSeconds: b.readSeconds,
+          learning: b.learning,
+          translateTo: b.translateTo
         });
       }
 
-      // Notes (only for books we have).
+      // Highlights and notes (only for books we have), matched by their own uid.
+      for (const uid of merged.deletedNotes ?? []) await db.notes.where('uid').equals(uid).delete();
       const idByUid = new Map((await db.books.toArray()).map((b) => [b.uid, b.id]));
       for (const n of merged.notes) {
         const bookId = idByUid.get(n.bookUid);
         if (bookId == null) continue;
         const { bookUid, ...fields } = n;
-        const existing = await db.notes
-          .where({ bookId, pageIndex: n.pageIndex, paragraphIndex: n.paragraphIndex })
-          .first();
+        const existing = await db.notes.where('uid').equals(n.uid).first();
         if (!existing) await db.notes.add({ ...fields, bookId });
         else if ((n.updatedAt ?? 0) > (existing.updatedAt ?? 0)) await db.notes.update(existing.id, fields);
       }
@@ -259,6 +273,11 @@ export async function applyState(merged) {
       await db.readingLog.bulkPut(merged.readingLog);
       await db.settings.put({ key: 'deletedBookUids', value: merged.deletedBookUids });
       await db.settings.put({ key: 'deletedTerms', value: merged.deletedTerms });
+      const prevNotes = (await db.settings.get('deletedNotes'))?.value ?? {};
+      await db.settings.put({
+        key: 'deletedNotes',
+        value: { ...prevNotes, ...Object.fromEntries((merged.deletedNotes ?? []).map((u) => [u, prevNotes[u] ?? Date.now()])) }
+      });
     }
   );
 

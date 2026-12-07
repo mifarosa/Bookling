@@ -3,10 +3,12 @@ import {
   clearResumeAnchor,
   db,
   deleteBook,
-  deleteNote,
+  addHighlight,
+  formatHighlight,
+  removeHighlight,
+  updateHighlightNote,
   ensureSeedData,
-  notesForBook,
-  saveNote,
+  highlightsForBook,
   setResumeAnchor
 } from '../src/lib/db.js';
 
@@ -48,32 +50,44 @@ describe('resume anchor', () => {
   });
 });
 
-describe('notes', () => {
-  it('creates then updates a note for the same paragraph', async () => {
+describe('highlights', () => {
+  const at = (kind, quote, extra = {}) => ({ pageIndex: 0, paragraphIndex: 0, kind, quote, ...extra });
+
+  it('keeps several highlights in one paragraph and does not duplicate the same quote', async () => {
     const bookId = await makeBook();
-    const created = await saveNote(bookId, 0, 0, 'Hello world.', 'first note');
-    expect(created.id).toBeDefined();
-
-    const updated = await saveNote(bookId, 0, 0, 'Hello world.', 'edited note');
-    expect(updated.id).toBe(created.id);
-
-    const all = await notesForBook(bookId);
-    expect(all).toHaveLength(1);
-    expect(all[0].text).toBe('edited note');
+    const a = await addHighlight(bookId, at('word', 'ancient'));
+    await addHighlight(bookId, at('text', 'An ancient tale.', { note: 'love it' }));
+    expect((await addHighlight(bookId, at('word', 'ancient'))).id).toBe(a.id);
+    const all = await highlightsForBook(bookId);
+    expect(all).toHaveLength(2);
+    expect(all.every((h) => h.uid)).toBe(true);
   });
 
-  it('deletes a note', async () => {
+  it('adds or edits a note on a highlight', async () => {
     const bookId = await makeBook();
-    const note = await saveNote(bookId, 0, 0, 'excerpt', 'text');
-    await deleteNote(note.id);
-    expect(await notesForBook(bookId)).toEqual([]);
+    const h = await addHighlight(bookId, at('paragraph', 'Hello world.'));
+    expect((await updateHighlightNote(h.id, '  nice  ')).text).toBe('nice');
   });
 
-  it('removes notes when the book is deleted', async () => {
+  it('removes a highlight and remembers it for sync', async () => {
     const bookId = await makeBook();
-    await saveNote(bookId, 0, 0, 'excerpt', 'text');
+    const h = await addHighlight(bookId, at('word', 'x'));
+    await removeHighlight(h.id);
+    expect(await highlightsForBook(bookId)).toEqual([]);
+    expect(Object.keys((await db.settings.get('deletedNotes')).value)).toEqual([h.uid]);
+  });
+
+  it('removes highlights when the book is deleted', async () => {
+    const bookId = await makeBook();
+    await addHighlight(bookId, at('word', 'x'));
     await deleteBook(bookId);
-    expect(await notesForBook(bookId)).toEqual([]);
+    expect(await highlightsForBook(bookId)).toEqual([]);
     expect(await db.books.get(bookId)).toBeUndefined();
+  });
+
+  it('formats a highlight for sharing', () => {
+    expect(formatHighlight({ quote: 'Call me Ishmael.', text: 'great opening' }, { title: 'Moby-Dick', author: 'Melville' })).toBe(
+      '“Call me Ishmael.”\n\ngreat opening\n\n— Moby-Dick — Melville'
+    );
   });
 });
