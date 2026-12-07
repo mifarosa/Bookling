@@ -1,5 +1,6 @@
 import { createLimiter, createSession, fakeVerify, hashPassword, revokeSession, userForToken, verifyPassword } from './auth.js';
 import { usageOf } from './db.js';
+import { fetchEpub, searchCatalog } from './catalog.js';
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -20,7 +21,7 @@ export const defaults = {
  * Pure request handler: `handle({ method, path, headers, body, ip })` -> `{ status, headers, body }`.
  * `headers` keys are lower-case, `body` is a Buffer. Keeping HTTP out of here makes it easy to test.
  */
-export function createApp({ db, vapid, config: overrides = {}, now = () => Date.now() }) {
+export function createApp({ db, vapid, config: overrides = {}, now = () => Date.now(), fetchFn = fetch }) {
   const config = { ...defaults, ...overrides };
   const loginLimiter = createLimiter({ max: 10, windowMs: 15 * 60_000 });
   const registerLimiter = createLimiter({ max: 20, windowMs: 60 * 60_000 });
@@ -200,6 +201,22 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
       if (method === 'DELETE') {
         db.prepare('DELETE FROM books WHERE user_id = ? AND uid = ?').run(user.id, uid);
         return json(200, { ok: true });
+      }
+    }
+
+    if (method === 'GET' && path === '/catalog/search') {
+      try {
+        return json(200, { results: await searchCatalog(url.searchParams.get('q'), url.searchParams.get('lang'), fetchFn, now()) });
+      } catch {
+        return err(502, 'Katalog şu an yanıt vermiyor; birazdan tekrar dene.');
+      }
+    }
+    const cm = /^\/catalog\/epub\/(\d{1,8})$/.exec(path);
+    if (method === 'GET' && cm) {
+      try {
+        return { status: 200, headers: { 'Content-Type': 'application/epub+zip' }, body: await fetchEpub(cm[1], fetchFn) };
+      } catch {
+        return err(502, 'Kitap indirilemedi; birazdan tekrar dene.');
       }
     }
 

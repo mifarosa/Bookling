@@ -78,6 +78,7 @@
 
 <div class="page">
   <h1>Kitap ekle</h1>
+  <p class="hint">Dosyan yok mu? <a href="#/find">Ücretsiz kitap bul veya satın al →</a></p>
   <form class="card" onsubmit={submit}>
     <label>
       Kitabın dili
