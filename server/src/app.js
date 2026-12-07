@@ -1,5 +1,5 @@
 import { createLimiter, createSession, fakeVerify, hashPassword, revokeSession, userForToken, verifyPassword } from './auth.js';
-import { usageOf } from './db.js';
+import { purgeExpiredBooks, usageOf } from './db.js';
 import { fetchEpub, searchCatalog } from './catalog.js';
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -14,7 +14,8 @@ export const defaults = {
   inviteCode: '',
   quotaBytes: 200 * MB,
   maxBookBytes: 60 * MB,
-  maxStateBytes: 8 * MB
+  maxStateBytes: 8 * MB,
+  transferHours: 24 // how long a book waits on the server for the device that wants it
 };
 
 /**
@@ -112,7 +113,7 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
     return json(200, { rev: curRev + 1 });
   }
 
-  function putBook(user, uid, req) {
+  function putBook(user, uid, req, keep) {
     if (!req.body.length) return err(400, 'Boş kitap.');
     if (req.body.length > config.maxBookBytes) return err(413, 'Bu kitap sunucu için çok büyük.');
     const enc = req.headers['content-encoding'] === 'gzip' ? 'gzip' : 'identity';
@@ -121,9 +122,10 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
       return err(413, 'Depolama kotan dolu; bir kitabı silip tekrar dene.');
     }
     db.prepare(
-      `INSERT INTO books (user_id, uid, enc, data, bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, uid) DO UPDATE SET enc = excluded.enc, data = excluded.data, bytes = excluded.bytes, updated_at = excluded.updated_at`
-    ).run(user.id, uid, enc, req.body, req.body.length, now());
+      `INSERT INTO books (user_id, uid, enc, data, bytes, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, uid) DO UPDATE SET enc = excluded.enc, data = excluded.data, bytes = excluded.bytes,
+         updated_at = excluded.updated_at, expires_at = excluded.expires_at`
+    ).run(user.id, uid, enc, req.body, req.body.length, now(), keep ? null : now() + config.transferHours * 3_600_000);
     return json(200, { ok: true });
   }
 
@@ -181,15 +183,58 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
     }
 
     if (method === 'GET' && path === '/books') {
-      const rows = db.prepare('SELECT uid, bytes, updated_at FROM books WHERE user_id = ?').all(user.id);
-      return json(200, { books: rows.map((r) => ({ uid: r.uid, bytes: Number(r.bytes), updatedAt: Number(r.updated_at) })) });
+      purgeExpiredBooks(db, now());
+      const rows = db.prepare('SELECT uid, bytes, updated_at, expires_at FROM books WHERE user_id = ?').all(user.id);
+      return json(200, {
+        books: rows.map((r) => ({
+          uid: r.uid,
+          bytes: Number(r.bytes),
+          updatedAt: Number(r.updated_at),
+          expiresAt: r.expires_at == null ? null : Number(r.expires_at)
+        }))
+      });
+    }
+
+    // Book transfers between a user's own devices: a device asks for books it lacks, the device that has
+    // them uploads a short-lived copy, and the copy is deleted as soon as the asking device has it.
+    if (path === '/transfers') {
+      const device = String(url.searchParams.get('device') ?? '');
+      if (method === 'GET') {
+        const rows = db
+          .prepare('SELECT DISTINCT uid FROM wanted WHERE user_id = ? AND device != ?')
+          .all(user.id, device);
+        return json(200, { wanted: rows.map((r) => r.uid) });
+      }
+      if (method === 'PUT') {
+        const b = parseJson(req);
+        if (!b || typeof b.device !== 'string' || !b.device || b.device.length > 64 || !Array.isArray(b.uids) || b.uids.length > 500) {
+          return err(400, 'Geçersiz istek.');
+        }
+        const uids = [...new Set(b.uids.filter((u) => typeof u === 'string' && UID_RE.test(u)))];
+        db.prepare('DELETE FROM wanted WHERE user_id = ? AND device = ?').run(user.id, b.device);
+        const add = db.prepare('INSERT INTO wanted (user_id, uid, device, requested_at) VALUES (?, ?, ?, ?)');
+        for (const uid of uids) add.run(user.id, uid, b.device, now());
+        return json(200, { ok: true });
+      }
+    }
+    const rm = /^\/books\/([^/]+)\/received$/.exec(path);
+    if (method === 'POST' && rm) {
+      const uid = decodeURIComponent(rm[1]);
+      const b = parseJson(req);
+      if (!UID_RE.test(uid) || typeof b?.device !== 'string') return err(400, 'Geçersiz istek.');
+      db.prepare('DELETE FROM wanted WHERE user_id = ? AND uid = ? AND device = ?').run(user.id, uid, b.device);
+      const waiting = db.prepare('SELECT 1 FROM wanted WHERE user_id = ? AND uid = ?').get(user.id, uid);
+      // A transfer copy has done its job once no device is waiting for it; backups stay.
+      if (!waiting) db.prepare('DELETE FROM books WHERE user_id = ? AND uid = ? AND expires_at IS NOT NULL').run(user.id, uid);
+      return json(200, { ok: true });
     }
     const m = /^\/books\/([^/]+)$/.exec(path);
     if (m) {
       const uid = decodeURIComponent(m[1]);
       if (!UID_RE.test(uid)) return err(400, 'Geçersiz kitap kimliği.');
-      if (method === 'PUT') return putBook(user, uid, req);
+      if (method === 'PUT') return putBook(user, uid, req, url.searchParams.get('keep') === '1');
       if (method === 'GET') {
+        purgeExpiredBooks(db, now());
         const row = db.prepare('SELECT enc, data FROM books WHERE user_id = ? AND uid = ?').get(user.id, uid);
         if (!row) return err(404, 'Kitap bulunamadı.');
         return {
@@ -200,6 +245,7 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
       }
       if (method === 'DELETE') {
         db.prepare('DELETE FROM books WHERE user_id = ? AND uid = ?').run(user.id, uid);
+        db.prepare('DELETE FROM wanted WHERE user_id = ? AND uid = ?').run(user.id, uid);
         return json(200, { ok: true });
       }
     }

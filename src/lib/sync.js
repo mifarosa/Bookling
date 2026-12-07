@@ -1,12 +1,18 @@
 import { db, deviceId } from './db.js';
 import { apiFetch, isLoggedIn } from './account.js';
+import { fetchCatalogBook } from './catalog.js';
+import { parseFile } from './importers/index.js';
+import { DEFAULT_WORDS_PER_PAGE, paginate } from './paginate.js';
 
 /**
  * Library sync through the Bookling server (see /server):
  *
  *  - /sync/state       one document with terms, reading progress, notes, reading log, deletions;
  *                      merged on every sync, versioned so two devices never overwrite each other
- *  - /books/<uid>      a book's pages (gzip); uploaded once, never changed
+ *  - /books/<uid>      a book's pages (gzip). The server only relays them: a device that lacks a book asks for
+ *                      it (/transfers), the device that has it uploads a copy that is deleted once received
+ *                      (or after a day). Free-catalog books are downloaded again instead (`source`), and a
+ *                      book marked `backup` is kept on the server for good.
  *
  * Merging is a union, so syncing twice, or from two devices at once, is safe.
  */
@@ -31,6 +37,8 @@ function normBook(b) {
   const out = { ...b, readSeconds: b.readSeconds ?? 0, resumeAnchor: b.resumeAnchor ?? null };
   if (out.learning === undefined) delete out.learning;
   if (!out.translateTo) delete out.translateTo;
+  if (!out.backup) delete out.backup;
+  if (!out.source) delete out.source;
   if (out.finishedAt) out.finishedAt = Number(out.finishedAt);
   else delete out.finishedAt;
   return out;
@@ -80,6 +88,8 @@ export function mergeStates(local = emptyState(), remote = emptyState()) {
         lastOpenedAt: latest.lastOpenedAt,
         learning: latest.learning,
         translateTo: latest.translateTo,
+        backup: latest.backup,
+        source: prev.source ?? b.source,
         finishedAt: Math.max(prev.finishedAt ?? 0, b.finishedAt ?? 0),
         readSeconds: Math.max(prev.readSeconds ?? 0, b.readSeconds ?? 0)
       })
@@ -174,7 +184,10 @@ export async function exportState() {
         finishedAt: b.finishedAt,
         readSeconds: b.readSeconds ?? 0,
         learning: b.learning,
-        translateTo: b.translateTo
+        translateTo: b.translateTo,
+        wordsPerPage: b.wordsPerPage,
+        backup: b.backup,
+        source: b.source
       })),
     notes: notes
       .filter((n) => n.uid && bookUid.has(n.bookId))
@@ -254,7 +267,8 @@ export async function applyState(merged) {
           finishedAt: b.finishedAt,
           readSeconds: b.readSeconds,
           learning: b.learning,
-          translateTo: b.translateTo
+          translateTo: b.translateTo,
+          backup: b.backup
         });
       }
 
@@ -311,10 +325,10 @@ async function gzip(text) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-async function uploadBook(uid, pages) {
+async function uploadBook(uid, pages, keep = false) {
   const text = JSON.stringify({ uid, pages });
   const zipped = await gzip(text);
-  await apiFetch(`/books/${encodeURIComponent(uid)}`, {
+  await apiFetch(`/books/${encodeURIComponent(uid)}${keep ? '?keep=1' : ''}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', ...(zipped ? { 'Content-Encoding': 'gzip' } : {}) },
     body: zipped ?? text
@@ -332,6 +346,16 @@ async function fetchRemoteState() {
 
 let running = null;
 
+/** Another device's copy of a free-catalog book is rebuilt from the same source with the same page size. */
+async function rebuildFromSource(meta) {
+  const language = await db.languages.where('name').equals(meta.lang).first();
+  if (!language) throw new Error('dil bulunamadı');
+  const parsed = await parseFile(await fetchCatalogBook({ id: meta.source.id, title: meta.title }));
+  const { pages } = paginate(parsed.blocks, language.code, meta.wordsPerPage || DEFAULT_WORDS_PER_PAGE);
+  await addDownloadedBook(meta, pages);
+  return pages.length !== meta.pageCount; // the catalog's text changed since the other device added it
+}
+
 /**
  * Full two-way sync.
  * @returns {Promise<{downloaded:number, uploaded:number, failed:string[]}>} `failed` holds readable
@@ -345,10 +369,11 @@ export function syncNow({ onProgress = () => {} } = {}) {
 }
 
 async function doSync(onProgress) {
-  await deviceId();
+  const device = await deviceId();
   const failed = [];
   let downloaded = 0;
   let uploaded = 0;
+  let pending = [];
 
   // The state document is versioned: if another device saved in between, the server answers 409
   // with its copy and we simply merge again.
@@ -360,25 +385,56 @@ async function doSync(onProgress) {
 
     const onServer = new Map(((await (await apiFetch('/books')).json()).books ?? []).map((b) => [b.uid, b]));
 
+    // Books this device doesn't have yet: take the relayed copy, rebuild from the catalog, or ask for it.
+    pending = [];
     for (const meta of missing) {
-      if (!onServer.has(meta.uid)) continue; // the other device hasn't uploaded its pages yet
-      onProgress(`İndiriliyor: ${meta.title}`);
       try {
-        const { pages } = await (await apiFetch(`/books/${encodeURIComponent(meta.uid)}`)).json();
-        await addDownloadedBook(meta, pages);
-        downloaded++;
+        if (onServer.has(meta.uid)) {
+          onProgress(`İndiriliyor: ${meta.title}`);
+          const { pages } = await (await apiFetch(`/books/${encodeURIComponent(meta.uid)}`)).json();
+          await addDownloadedBook(meta, pages);
+          await apiFetch(`/books/${encodeURIComponent(meta.uid)}/received`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device })
+          }).catch(() => {});
+          downloaded++;
+        } else if (meta.source?.type === 'gutenberg') {
+          onProgress(`Katalogdan indiriliyor: ${meta.title}`);
+          if (await rebuildFromSource(meta)) failed.push(`${meta.title}: katalogdaki metin değişmiş, okuma yerin kayabilir.`);
+          downloaded++;
+        } else {
+          pending.push(meta);
+        }
       } catch (e) {
+        if (e.name === 'AuthError') throw e;
         failed.push(`${meta.title}: ${e.message}`);
       }
     }
+    await apiFetch('/transfers', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device, uids: pending.map((m) => m.uid) })
+    });
 
+    // Books another device asked for are uploaded as a short-lived copy; "backup" books are kept for good.
+    const wanted = new Set(
+      (await (await apiFetch(`/transfers?device=${encodeURIComponent(device)}`)).json()).wanted ?? []
+    );
     for (const b of await db.books.toArray()) {
-      if (!b.uid || onServer.has(b.uid)) continue;
-      onProgress(`Yükleniyor: ${b.title}`);
+      if (!b.uid) continue;
+      const entry = onServer.get(b.uid);
+      const keep = !!b.backup;
+      const transfer = !keep && wanted.has(b.uid) && !b.source;
       try {
-        await uploadBook(b.uid, await pagesOf(b.id));
-        onServer.set(b.uid, { uid: b.uid });
-        uploaded++;
+        if (keep ? !entry || entry.expiresAt != null : transfer && (!entry || entry.expiresAt == null)) {
+          onProgress(`Yükleniyor: ${b.title}`);
+          await uploadBook(b.uid, await pagesOf(b.id), keep);
+          onServer.set(b.uid, { uid: b.uid, expiresAt: keep ? null : Date.now() });
+          uploaded++;
+        } else if (!keep && !transfer && entry && entry.expiresAt == null) {
+          await apiFetch(`/books/${encodeURIComponent(b.uid)}`, { method: 'DELETE' }); // backup switched off
+        }
       } catch (e) {
         if (e.name === 'AuthError') throw e;
         failed.push(`${b.title}: ${e.message}`);
@@ -401,7 +457,10 @@ async function doSync(onProgress) {
     if (attempt === 3) throw new Error('Başka bir cihaz aynı anda eşitliyor; birazdan tekrar dene.');
   }
 
-  await db.settings.put({ key: 'lastSyncAt', value: Date.now() });
+  await db.settings.bulkPut([
+    { key: 'lastSyncAt', value: Date.now() },
+    { key: 'pendingBooks', value: pending.map(({ uid, title, author }) => ({ uid, title, author })) }
+  ]);
   return { downloaded, uploaded, failed };
 }
 

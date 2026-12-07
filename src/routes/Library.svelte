@@ -12,6 +12,8 @@
   } from '../lib/habits.js';
   import { getReminder, isPastTime } from '../lib/reminder.js';
 
+  // Books another device has but this one is still waiting for (see sync.js).
+  const pending = liveQuery(async () => (await db.settings.get('pendingBooks'))?.value ?? []);
   const books = liveQuery(() => db.books.orderBy('lastOpenedAt').reverse().toArray());
   const languages = liveQuery(() => db.languages.toArray());
 
@@ -64,6 +66,19 @@
       <a class="button primary" href="#/import">＋ Kitap ekle</a>
     </div>
   </div>
+
+  {#if $pending?.length}
+    <section class="card pending" role="status">
+      <strong>📲 Başka cihazdaki {$pending.length === 1 ? 'kitap' : 'kitaplar'} bekleniyor</strong>
+      <ul>
+        {#each $pending as p (p.uid)}<li>{p.title}{p.author ? ` — ${p.author}` : ''}</li>{/each}
+      </ul>
+      <p class="muted small">
+        Kitap dosyası sunucuda saklanmaz; o kitabın olduğu cihazda Bookling'i açınca buraya gönderilir. Gönderildikten sonra
+        bir gün içinde bu cihazda Bookling'i aç.
+      </p>
+    </section>
+  {/if}
 
   {#if $books && $books.length === 0}
     <div class="card empty-state">
@@ -148,6 +163,18 @@
   .header {
     justify-content: space-between;
     margin-bottom: 0.25rem;
+  }
+  .pending {
+    margin-bottom: 1rem;
+    display: grid;
+    gap: 0.4rem;
+  }
+  .pending ul {
+    margin: 0;
+    padding-inline-start: 1.2rem;
+  }
+  .pending p {
+    margin: 0;
   }
   .today {
     display: flex;

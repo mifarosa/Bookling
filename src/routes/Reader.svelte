@@ -20,6 +20,7 @@
   import { buildSections, sectionOf } from '../lib/sections.js';
   import { createReadingTimer, formatDuration } from '../lib/habits.js';
   import { reportDoneIfMet } from '../lib/reminder.js';
+  import { syncSoon } from '../lib/sync.js';
   import { navigate } from '../lib/router.svelte.js';
   import TermPanel from '../components/TermPanel.svelte';
   import SelectionPanel from '../components/SelectionPanel.svelte';
@@ -633,7 +634,26 @@
   const sortedHighlights = $derived(
     [...highlights].sort((a, b) => a.pageIndex - b.pageIndex || a.paragraphIndex - b.paragraphIndex || a.createdAt - b.createdAt)
   );
-  const copyAll = () => copyText(sortedHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
+  // The log can get long: filter by kind and show it a page at a time.
+  const LOG_PAGE = 20;
+  let logKind = $state('all');
+  let logPage = $state(0);
+  let logTop = $state(null);
+  const filteredHighlights = $derived(logKind === 'all' ? sortedHighlights : sortedHighlights.filter((h) => h.kind === logKind));
+  const logPages = $derived(Math.max(1, Math.ceil(filteredHighlights.length / LOG_PAGE)));
+  const logPageNow = $derived(Math.min(logPage, logPages - 1)); // deleting the last entry of a page steps back
+  const shownHighlights = $derived(filteredHighlights.slice(logPageNow * LOG_PAGE, (logPageNow + 1) * LOG_PAGE));
+  const kindCount = (k) => highlights.filter((h) => h.kind === k).length;
+  function setLogKind(k) {
+    logKind = k;
+    logPage = 0;
+  }
+  async function goLogPage(n) {
+    logPage = Math.min(Math.max(n, 0), logPages - 1);
+    await tick();
+    logTop?.scrollIntoView({ block: 'nearest' });
+  }
+  const copyAll = () => copyText(filteredHighlights.map((h) => formatHighlight(h, book)).join('\n\n———\n\n'));
 
   async function setLearning(on) {
     await db.books.update(bookId, { learning: on });
@@ -641,6 +661,12 @@
     selected = null;
     phraseSelection = '';
     focused = null;
+  }
+
+  async function setBackup(on) {
+    await db.books.update(bookId, { backup: on });
+    book.backup = on;
+    syncSoon(500);
   }
 
   async function setTranslateTo(code) {
@@ -708,7 +734,7 @@
             >☰</button
           >
         {/if}
-        <button class="icon" onclick={() => (showNotes = true)} aria-label="Kitap günlüğüm" title="Günlüğüm">
+        <button class="icon" onclick={() => { logPage = 0; showNotes = true; }} aria-label="Kitap günlüğüm" title="Günlüğüm">
           ♥{#if highlights.length}<sup>{highlights.length}</sup>{/if}
         </button>
         <button class="icon" onclick={() => (showAppearance = true)} aria-label="Görünüm ayarları" title="Görünüm"
@@ -886,11 +912,17 @@
   {#if showNotes}
     <Sheet title="Kitap günlüğüm" onclose={() => (showNotes = false)}>
       {#if highlights.length}
+        <div class="log-filter" bind:this={logTop} role="group" aria-label="Türe göre filtrele">
+          <button class:on={logKind === 'all'} onclick={() => setLogKind('all')}>Hepsi {highlights.length}</button>
+          {#each [['word', '♥ Kelime'], ['text', '❝ Cümle'], ['paragraph', '¶ Paragraf']] as [k, label]}
+            {#if kindCount(k)}<button class:on={logKind === k} onclick={() => setLogKind(k)}>{label} {kindCount(k)}</button>{/if}
+          {/each}
+        </div>
         <div class="row log-actions">
-          <button onclick={copyAll}>📋 Hepsini kopyala</button>
+          <button onclick={copyAll}>📋 {logKind === 'all' ? 'Hepsini' : 'Bu listeyi'} kopyala</button>
         </div>
         <ul class="list">
-          {#each sortedHighlights as h (h.id)}
+          {#each shownHighlights as h (h.id)}
             <li class="log-item">
               <button class="list-row note-row" onclick={() => jumpToNote(h)} title="Kitapta göster">
                 <span class="quote"><span class="kind" aria-hidden="true">{KIND_ICON[h.kind]}</span> {h.quote}</span>
@@ -904,6 +936,13 @@
             </li>
           {/each}
         </ul>
+        {#if logPages > 1}
+          <nav class="log-pager" aria-label="Günlük sayfaları">
+            <button onclick={() => goLogPage(logPageNow - 1)} disabled={logPageNow === 0} aria-label="Önceki sayfa">‹</button>
+            <span class="muted">Sayfa {logPageNow + 1} / {logPages}</span>
+            <button onclick={() => goLogPage(logPageNow + 1)} disabled={logPageNow >= logPages - 1} aria-label="Sonraki sayfa">›</button>
+          </nav>
+        {/if}
         {#if toast}<p class="hint" role="status">{toast}</p>{/if}
       {:else}
         <p class="muted">
@@ -923,6 +962,13 @@
             <input type="checkbox" checked={learning} onchange={(e) => setLearning(e.currentTarget.checked)} />
             Dil öğreniyorum (dokununca çeviri ve kelime listesi)
           </label>
+          <label class="inline">
+            <input type="checkbox" checked={!!book.backup} onchange={(e) => setBackup(e.currentTarget.checked)} />
+            Sunucuda yedekle
+          </label>
+          <span class="muted small">
+            Kapalıyken kitap sunucuda durmaz; yalnızca başka cihaz isterse bir günlüğüne aktarılır.
+          </span>
           {#if learning}
             <label class="translate-to">
               Çeviri dili
@@ -1150,7 +1196,33 @@
     right: -0.1rem;
     top: 0.1em;
     font-size: 0.7em;
-    opacity: 0.75;
+    opacity: 0.6;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+  }
+  /* The paragraph you picked: its heart stands out. */
+  .para.has-note.focused::after {
+    opacity: 1;
+    font-size: 1.05em;
+    right: 0;
+    top: 0;
+    animation: heart-pop 0.35s ease;
+    text-shadow: 0 0 0.6em color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  @keyframes heart-pop {
+    0% {
+      transform: scale(0.6);
+    }
+    60% {
+      transform: scale(1.35);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .para.has-note.focused::after {
+      animation: none;
+    }
   }
   .img-block {
     margin: 1.2em 0;
@@ -1266,6 +1338,34 @@
   }
   .log-actions {
     margin-bottom: 0.5rem;
+  }
+  .log-filter {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.5rem;
+  }
+  .log-filter button {
+    padding: 0.3rem 0.7rem;
+    border-radius: 999px;
+    font-size: 0.85rem;
+  }
+  .log-filter button.on {
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .log-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+    font-size: 0.9rem;
+  }
+  .log-pager button {
+    min-width: 3rem;
+    font-size: 1.2rem;
   }
   .log-item {
     border-bottom: 1px solid var(--border);
