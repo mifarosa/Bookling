@@ -35,12 +35,12 @@ The Web Push (VAPID) key pair is generated on first start and kept in the databa
 ## API
 
 `POST /auth/register|login|logout`, `GET /me`, `GET|PUT /sync/state` (versioned, `409` on conflict),
-`GET /books`, `PUT|GET|DELETE /books/:uid` (`?keep=1` stores it as a backup), `GET|PUT /transfers`, `POST /books/:uid/received`, `GET /catalog/search|epub/:id`, `GET /vapid`, `POST /push/subscribe|unsubscribe|done`,
+`GET /books`, `PUT|GET|DELETE /books/:uid` (`?keep=1` stores it as a backup), `GET|PUT /transfers`, `POST /books/:uid/received`, `GET /vapid`, `POST /push/subscribe|unsubscribe|done`,
 `GET /health`.
 
 ## Books: relay, not storage
 
-By default the server only **relays** a book between a user's own devices. A new device asks for the books it lacks; the device that has the file uploads it the next time it syncs; the copy is deleted as soon as the asking device has downloaded it, or after `TRANSFER_HOURS` if nobody does. Books from the free catalog are not uploaded at all (the new device downloads them again). A user can switch on "Sunucuda yedekle" for a book, which keeps its copy permanently (counted against the quota).
+By default the server only **relays** a book between a user's own devices. A new device asks for the books it lacks; the device that has the file uploads it the next time it syncs; the copy is deleted as soon as the asking device has downloaded it, or after `TRANSFER_HOURS` if nobody does. A user can switch on "Sunucuda yedekle" for a book, which keeps its copy permanently (counted against the quota).
 
 ## Notes
 

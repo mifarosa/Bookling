@@ -23,7 +23,7 @@ function wordsIn(paragraphs, code) {
  * @param {{title:string, author?:string, blocks:Array, chapters?:Array<{title:string, blockIndex:number}>}} parsed
  * @param {{id:number, code:string}} language
  */
-export async function saveBook(parsed, language, wordsPerPage, { learning = true, source = null } = {}) {
+export async function saveBook(parsed, language, wordsPerPage, { learning = true } = {}) {
   const { pages, blockPage } = paginate(parsed.blocks, language.code, wordsPerPage);
   if (!pages.length) throw new Error('Metin boş görünüyor.');
 
@@ -45,7 +45,6 @@ export async function saveBook(parsed, language, wordsPerPage, { learning = true
       author: parsed.author || '',
       languageId: language.id,
       pageCount: pages.length,
-      wordsPerPage,
       wordCount,
       currentPage: 0,
       resumeAnchor: null,
@@ -53,9 +52,7 @@ export async function saveBook(parsed, language, wordsPerPage, { learning = true
       createdAt: Date.now(),
       lastOpenedAt: Date.now(),
       // Only stored when switched off; a missing value means "I'm learning from this book".
-      ...(learning ? {} : { learning: false }),
-      // Where the book can be downloaded again (free catalog), so another device can fetch it itself.
-      ...(source ? { source } : {})
+      ...(learning ? {} : { learning: false })
     });
     await db.pages.bulkAdd(pages.map((paragraphs, index) => ({ bookId: id, index, paragraphs })));
     return id;

@@ -5,10 +5,10 @@ import { openDb } from '../server/src/db.js';
 import { ensureVapid, vapidHeaders } from '../server/src/vapid.js';
 import { isDue, runReminders } from '../server/src/reminders.js';
 
-async function setup(config = {}, fetchFn) {
+async function setup(config = {}) {
   const db = openDb(':memory:');
   const vapid = await ensureVapid(db, 'mailto:t@example.com');
-  const app = createApp({ db, vapid, config, fetchFn });
+  const app = createApp({ db, vapid, config });
   let n = 0;
   const call = async (method, path, { token, body, headers = {}, raw } = {}) => {
     const res = await app.handle({
@@ -201,46 +201,6 @@ describe('reminders', () => {
     await s.call('POST', '/push/subscribe', { token, body: { subscription, time: '20:00', tz: 'UTC' } });
     await s.call('POST', '/push/unsubscribe', { token, body: { endpoint: subscription.endpoint } });
     expect(s.db.prepare('SELECT COUNT(*) AS n FROM push_subs').get().n).toBe(0);
-  });
-});
-
-describe('catalog', () => {
-  const gutendex = {
-    results: [
-      { id: 1342, title: 'Pride and Prejudice', authors: [{ name: 'Austen, Jane' }], languages: ['en'], download_count: 9, formats: { 'application/epub+zip': 'x', 'image/jpeg': 'c.jpg' } },
-      { id: 2, title: 'No epub', authors: [], languages: ['en'], formats: {} }
-    ]
-  };
-  const fake = (calls) => async (url) => {
-    calls.push(String(url));
-    if (String(url).includes('gutendex')) return new Response(JSON.stringify(gutendex), { status: 200 });
-    return new Response(Buffer.from('PK-epub'), { status: 200 });
-  };
-
-  it('needs a login, lists only books that have an EPUB, and caches the answer', async () => {
-    const calls = [];
-    const s = await setup({}, fake(calls));
-    expect((await s.call('GET', '/catalog/search?q=austen')).status).toBe(401);
-    const token = await s.signup();
-    const r = (await s.call('GET', '/catalog/search?q=austen&lang=en', { token })).json();
-    expect(r.results).toEqual([{ id: 1342, title: 'Pride and Prejudice', authors: ['Austen, Jane'], languages: ['en'], downloads: 9, cover: 'c.jpg' }]);
-    await s.call('GET', '/catalog/search?q=austen&lang=en', { token });
-    expect(calls.filter((u) => u.includes('gutendex'))).toHaveLength(1);
-  });
-
-  it('hands over an EPUB for a numeric id only', async () => {
-    const s = await setup({}, fake([]));
-    const token = await s.signup();
-    const ok = await s.call('GET', '/catalog/epub/1342', { token });
-    expect(ok.status).toBe(200);
-    expect(ok.text.toString()).toBe('PK-epub');
-    expect((await s.call('GET', '/catalog/epub/abc', { token })).status).toBe(404);
-  });
-
-  it('answers 502 when the catalog is down', async () => {
-    const s = await setup({}, async () => new Response('', { status: 503 }));
-    const token = await s.signup();
-    expect((await s.call('GET', '/catalog/search?q=dickens', { token })).status).toBe(502);
   });
 });
 

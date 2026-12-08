@@ -1,8 +1,5 @@
 import { db, deviceId } from './db.js';
 import { apiFetch, isLoggedIn } from './account.js';
-import { fetchCatalogBook } from './catalog.js';
-import { parseFile } from './importers/index.js';
-import { DEFAULT_WORDS_PER_PAGE, paginate } from './paginate.js';
 
 /**
  * Library sync through the Bookling server (see /server):
@@ -11,8 +8,7 @@ import { DEFAULT_WORDS_PER_PAGE, paginate } from './paginate.js';
  *                      merged on every sync, versioned so two devices never overwrite each other
  *  - /books/<uid>      a book's pages (gzip). The server only relays them: a device that lacks a book asks for
  *                      it (/transfers), the device that has it uploads a copy that is deleted once received
- *                      (or after a day). Free-catalog books are downloaded again instead (`source`), and a
- *                      book marked `backup` is kept on the server for good.
+ *                      (or after a day). A book marked `backup` is kept on the server for good.
  *
  * Merging is a union, so syncing twice, or from two devices at once, is safe.
  */
@@ -38,7 +34,6 @@ function normBook(b) {
   if (out.learning === undefined) delete out.learning;
   if (!out.translateTo) delete out.translateTo;
   if (!out.backup) delete out.backup;
-  if (!out.source) delete out.source;
   if (out.finishedAt) out.finishedAt = Number(out.finishedAt);
   else delete out.finishedAt;
   return out;
@@ -89,7 +84,6 @@ export function mergeStates(local = emptyState(), remote = emptyState()) {
         learning: latest.learning,
         translateTo: latest.translateTo,
         backup: latest.backup,
-        source: prev.source ?? b.source,
         finishedAt: Math.max(prev.finishedAt ?? 0, b.finishedAt ?? 0),
         readSeconds: Math.max(prev.readSeconds ?? 0, b.readSeconds ?? 0)
       })
@@ -185,9 +179,7 @@ export async function exportState() {
         readSeconds: b.readSeconds ?? 0,
         learning: b.learning,
         translateTo: b.translateTo,
-        wordsPerPage: b.wordsPerPage,
-        backup: b.backup,
-        source: b.source
+        backup: b.backup
       })),
     notes: notes
       .filter((n) => n.uid && bookUid.has(n.bookId))
@@ -346,16 +338,6 @@ async function fetchRemoteState() {
 
 let running = null;
 
-/** Another device's copy of a free-catalog book is rebuilt from the same source with the same page size. */
-async function rebuildFromSource(meta) {
-  const language = await db.languages.where('name').equals(meta.lang).first();
-  if (!language) throw new Error('dil bulunamadı');
-  const parsed = await parseFile(await fetchCatalogBook({ id: meta.source.id, title: meta.title }));
-  const { pages } = paginate(parsed.blocks, language.code, meta.wordsPerPage || DEFAULT_WORDS_PER_PAGE);
-  await addDownloadedBook(meta, pages);
-  return pages.length !== meta.pageCount; // the catalog's text changed since the other device added it
-}
-
 /**
  * Full two-way sync.
  * @returns {Promise<{downloaded:number, uploaded:number, failed:string[]}>} `failed` holds readable
@@ -385,7 +367,7 @@ async function doSync(onProgress) {
 
     const onServer = new Map(((await (await apiFetch('/books')).json()).books ?? []).map((b) => [b.uid, b]));
 
-    // Books this device doesn't have yet: take the relayed copy, rebuild from the catalog, or ask for it.
+    // Books this device doesn't have yet: take the relayed copy, or ask for it.
     pending = [];
     for (const meta of missing) {
       try {
@@ -398,10 +380,6 @@ async function doSync(onProgress) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ device })
           }).catch(() => {});
-          downloaded++;
-        } else if (meta.source?.type === 'gutenberg') {
-          onProgress(`Katalogdan indiriliyor: ${meta.title}`);
-          if (await rebuildFromSource(meta)) failed.push(`${meta.title}: katalogdaki metin değişmiş, okuma yerin kayabilir.`);
           downloaded++;
         } else {
           pending.push(meta);
@@ -425,7 +403,7 @@ async function doSync(onProgress) {
       if (!b.uid) continue;
       const entry = onServer.get(b.uid);
       const keep = !!b.backup;
-      const transfer = !keep && wanted.has(b.uid) && !b.source;
+      const transfer = !keep && wanted.has(b.uid);
       try {
         if (keep ? !entry || entry.expiresAt != null : transfer && (!entry || entry.expiresAt == null)) {
           onProgress(`Yükleniyor: ${b.title}`);
