@@ -963,11 +963,11 @@
             Dil öğreniyorum (dokununca çeviri ve kelime listesi)
           </label>
           <label class="inline">
-            <input type="checkbox" checked={!!book.backup} onchange={(e) => setBackup(e.currentTarget.checked)} />
-            Sunucuda yedekle
+            <input type="checkbox" checked={book.backup !== false} onchange={(e) => setBackup(e.currentTarget.checked)} />
+            Sunucuda sakla
           </label>
           <span class="muted small">
-            Kapalıyken kitap sunucuda durmaz; yalnızca başka cihaz isterse bir günlüğüne aktarılır.
+            Açıkken kitap hesabına yüklenir, her cihazda hazır gelir. Kapatırsan sunucuda durmaz; başka cihaz isterse bir günlüğüne aktarılır.
           </span>
           {#if learning}
             <label class="translate-to">

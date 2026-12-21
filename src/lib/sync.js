@@ -8,7 +8,8 @@ import { apiFetch, isLoggedIn } from './account.js';
  *                      merged on every sync, versioned so two devices never overwrite each other
  *  - /books/<uid>      a book's pages (gzip). The server only relays them: a device that lacks a book asks for
  *                      it (/transfers), the device that has it uploads a copy that is deleted once received
- *                      (or after a day). A book marked `backup` is kept on the server for good.
+ *                      (or after a day). By default a book is kept on the server (`backup` is only stored
+ *                      when switched off); a book with `backup: false` is only relayed.
  *
  * Merging is a union, so syncing twice, or from two devices at once, is safe.
  */
@@ -33,7 +34,7 @@ function normBook(b) {
   const out = { ...b, readSeconds: b.readSeconds ?? 0, resumeAnchor: b.resumeAnchor ?? null };
   if (out.learning === undefined) delete out.learning;
   if (!out.translateTo) delete out.translateTo;
-  if (!out.backup) delete out.backup;
+  if (out.backup === undefined) delete out.backup; // unset = kept on the server
   if (out.finishedAt) out.finishedAt = Number(out.finishedAt);
   else delete out.finishedAt;
   return out;
@@ -395,14 +396,15 @@ async function doSync(onProgress) {
       body: JSON.stringify({ device, uids: pending.map((m) => m.uid) })
     });
 
-    // Books another device asked for are uploaded as a short-lived copy; "backup" books are kept for good.
+    // Books are kept on the server by default; a book with backup switched off is only uploaded, as a
+    // short-lived copy, when another device asks for it.
     const wanted = new Set(
       (await (await apiFetch(`/transfers?device=${encodeURIComponent(device)}`)).json()).wanted ?? []
     );
     for (const b of await db.books.toArray()) {
       if (!b.uid) continue;
       const entry = onServer.get(b.uid);
-      const keep = !!b.backup;
+      const keep = b.backup !== false; // books are kept on the server unless the reader opts out
       const transfer = !keep && wanted.has(b.uid);
       try {
         if (keep ? !entry || entry.expiresAt != null : transfer && (!entry || entry.expiresAt == null)) {
@@ -411,7 +413,7 @@ async function doSync(onProgress) {
           onServer.set(b.uid, { uid: b.uid, expiresAt: keep ? null : Date.now() });
           uploaded++;
         } else if (!keep && !transfer && entry && entry.expiresAt == null) {
-          await apiFetch(`/books/${encodeURIComponent(b.uid)}`, { method: 'DELETE' }); // backup switched off
+          await apiFetch(`/books/${encodeURIComponent(b.uid)}`, { method: 'DELETE' }); // opted out of keeping it
         }
       } catch (e) {
         if (e.name === 'AuthError') throw e;

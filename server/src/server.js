@@ -9,7 +9,6 @@ const MB = 1024 * 1024;
 const config = {
   allowedOrigin: env.ALLOWED_ORIGIN || '*',
   allowRegistration: env.ALLOW_REGISTRATION !== 'false',
-  inviteCode: env.INVITE_CODE || '',
   quotaBytes: Number(env.QUOTA_MB || 200) * MB,
   maxBookBytes: Number(env.MAX_BOOK_MB || 60) * MB,
   maxStateBytes: defaults.maxStateBytes,

@@ -55,10 +55,26 @@ describe('sync through the server', () => {
   const serverBooks = async () =>
     (await (await fetch('https://books.example/books', { headers: { Authorization: `Bearer ${(await getAccount()).token}` } })).json()).books;
 
-  it('relays a local book to a new device only when it asks, then forgets it', async () => {
+  it('keeps books on the server by default, so a new device simply downloads them', async () => {
     await freshDevice();
     await register('me@example.com', 'password1');
-    const { en } = await addLocalBook();
+    await addLocalBook();
+    expect(await syncNow()).toMatchObject({ uploaded: 1, failed: [] });
+    expect((await serverBooks())[0]).toMatchObject({ uid: 'book-1', expiresAt: null });
+
+    await freshDevice();
+    await login('me@example.com', 'password1');
+    expect(await syncNow()).toMatchObject({ downloaded: 1 });
+    const got = await db.books.where('uid').equals('book-1').first();
+    expect((await db.pages.where('bookId').equals(got.id).count())).toBe(2);
+    expect(got.currentPage).toBe(1);
+    expect(await serverBooks()).toHaveLength(1); // still there for the next device
+  });
+
+  it('relays a book whose owner opted out of keeping it, only when another device asks', async () => {
+    await freshDevice();
+    await register('me@example.com', 'password1');
+    const { en } = await addLocalBook('book-1', { backup: false });
     await saveTerm(en.id, 'ishmael', { status: 2, translation: 'x' });
     expect(await syncNow()).toMatchObject({ uploaded: 0, failed: [] }); // nobody wants it yet
     expect(await serverBooks()).toEqual([]);
@@ -84,10 +100,10 @@ describe('sync through the server', () => {
     expect((await db.settings.get('pendingBooks')).value).toEqual([]);
   });
 
-  it('keeps a backup copy on the server and drops it when backup is switched off', async () => {
+  it('drops the server copy when keeping it is switched off', async () => {
     await freshDevice();
     await register('me@example.com', 'password1');
-    const { bookId } = await addLocalBook('kept', { backup: true });
+    const { bookId } = await addLocalBook('kept');
     expect((await syncNow()).uploaded).toBe(1);
     expect((await serverBooks())[0]).toMatchObject({ uid: 'kept', expiresAt: null });
     await db.books.update(bookId, { backup: false });
@@ -115,7 +131,7 @@ describe('sync through the server', () => {
     await freshDevice();
     await register('me@example.com', 'password1');
     const en = (await db.languages.toArray()).find((l) => l.name === 'English');
-    const bookId = await db.books.add({ uid: 'big', title: 'Big', languageId: en.id, pageCount: 1, currentPage: 0, backup: true });
+    const bookId = await db.books.add({ uid: 'big', title: 'Big', languageId: en.id, pageCount: 1, currentPage: 0 });
     await db.pages.add({ bookId, index: 0, paragraphs: Array.from({ length: 400 }, (_, i) => `random ${Math.random()} ${i}`) });
     const r = await syncNow();
     expect(r.uploaded).toBe(0);

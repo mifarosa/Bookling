@@ -36,7 +36,6 @@
   let account = $state(null); // { email, usedBytes, quotaBytes } when signed in
   let email = $state('');
   let password = $state('');
-  let invite = $state('');
   let lastSync = $state(0);
   let syncing = $state(false);
   let syncMsg = $state('');
@@ -154,7 +153,7 @@
     syncing = true;
     try {
       if (!builtIn) await setApiUrl(apiUrl);
-      if (mode === 'register') await register(email.trim(), password, invite.trim() || undefined);
+      if (mode === 'register') await register(email.trim(), password);
       else await login(email.trim(), password);
       password = '';
       await refreshAccount();
@@ -243,13 +242,6 @@
           Parola
           <input bind:value={password} type="password" autocomplete="current-password" minlength="8" required />
         </label>
-        <details>
-          <summary class="muted">Davet kodum var</summary>
-          <label>
-            Davet kodu (sunucu istiyorsa)
-            <input bind:value={invite} autocomplete="off" />
-          </label>
-        </details>
         <div class="row">
           <button class="primary" type="submit" disabled={syncing || (!builtIn && !apiUrl.trim())}>
             {syncing ? 'Bekle…' : 'Giriş yap'}

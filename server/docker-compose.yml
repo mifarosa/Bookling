@@ -9,8 +9,7 @@ services:
       TRUST_PROXY: "true"
       VAPID_SUBJECT: mailto:you@example.com
       QUOTA_MB: 200
-      # INVITE_CODE: some-secret          # uncomment so only people with the code can sign up
-      # ALLOW_REGISTRATION: "false"       # or close sign-ups once your friends are in
+      # ALLOW_REGISTRATION: "false"       # close sign-ups once everyone who should have an account does
     volumes:
       - bookling-data:/data
   caddy:
