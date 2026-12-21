@@ -81,7 +81,7 @@ Terms page regularly.
 
 Bookling can be used fully offline with no account. To read the same library on every device, run the small
 server in [`server/`](server) (Node 22+, SQLite, no dependencies; see its README for Docker/HTTPS) and sign in under
-*Settings → Hesap ve eşitleme* (or bake the address in with `VITE_API_URL`). The server stores, per user:
+*Settings → Hesap ve eşitleme* (or bake the address in with `VITE_API_URL`; the GitHub Pages workflow reads it from the repository variable `API_URL`, so users never have to type it). The server stores, per user:
 reading progress, terms, notes and reading log (merged from all devices, so nothing is overwritten), the books
 themselves (gzip, per-user storage quota) and the daily-reminder subscription.
 
