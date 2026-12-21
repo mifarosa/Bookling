@@ -62,12 +62,9 @@ describe('accounts', () => {
     expect(last.status).toBe(429);
   });
 
-  it('can close registration or require an invite code', async () => {
+  it('can close registration', async () => {
     const closed = await setup({ allowRegistration: false });
     expect((await closed.call('POST', '/auth/register', { body: { email: 'a@b.co', password: 'password1' } })).status).toBe(403);
-    const invite = await setup({ inviteCode: 'secret' });
-    expect((await invite.call('POST', '/auth/register', { body: { email: 'a@b.co', password: 'password1' } })).status).toBe(403);
-    expect((await invite.call('POST', '/auth/register', { body: { email: 'a@b.co', password: 'password1', invite: 'secret' } })).status).toBe(201);
   });
 
   it('requires a token for data routes', async () => {

@@ -75,8 +75,8 @@ export async function apiFetch(path, init = {}, { auth = true, allow = [] } = {}
 
 const jsonInit = (body, method = 'POST') => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-export async function register(email, password, invite) {
-  const res = await apiFetch('/auth/register', jsonInit({ email, password, invite }), { auth: false });
+export async function register(email, password) {
+  const res = await apiFetch('/auth/register', jsonInit({ email, password }), { auth: false });
   await saveSession(await res.json());
 }
 

@@ -10,7 +10,6 @@ const MB = 1024 * 1024;
 export const defaults = {
   allowedOrigin: '*',
   allowRegistration: true,
-  inviteCode: '',
   quotaBytes: 200 * MB,
   maxBookBytes: 60 * MB,
   maxStateBytes: 8 * MB,
@@ -62,10 +61,6 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
     const b = parseJson(req);
     const email = String(b?.email ?? '').trim();
     const password = String(b?.password ?? '');
-    if (config.inviteCode && b?.invite !== config.inviteCode) {
-      registerLimiter.fail(req.ip, now());
-      return err(403, 'Davet kodu yanlış.');
-    }
     if (!EMAIL_RE.test(email)) return err(400, 'Geçerli bir e-posta gir.');
     if (password.length < 8 || password.length > 200) return err(400, 'Parola en az 8 karakter olmalı.');
     registerLimiter.fail(req.ip, now()); // counts every attempt, successful or not
@@ -157,7 +152,7 @@ export function createApp({ db, vapid, config: overrides = {}, now = () => Date.
     if (method === 'GET' && path === '/health') return json(200, { ok: true });
     if (method === 'GET' && path === '/vapid') return json(200, { publicKey: vapid.publicKey });
     if (method === 'GET' && path === '/config') {
-      return json(200, { registration: config.allowRegistration, invite: !!config.inviteCode, quotaBytes: config.quotaBytes });
+      return json(200, { registration: config.allowRegistration, quotaBytes: config.quotaBytes });
     }
     if (method === 'POST' && path === '/auth/register') return register(req);
     if (method === 'POST' && path === '/auth/login') return login(req);

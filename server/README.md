@@ -23,7 +23,6 @@ Settings → "Hesap ve eşitleme". The app must be served over HTTPS and the ser
 | `DB_PATH` | `./bookling.db` | SQLite file (back this up: it is everything) |
 | `ALLOWED_ORIGIN` | `*` | The app's origin, e.g. `https://mifarosa.github.io` (CORS) |
 | `ALLOW_REGISTRATION` | `true` | `false` closes sign-ups |
-| `INVITE_CODE` | – | If set, sign-up needs this code |
 | `QUOTA_MB` | `200` | Storage per user (books + sync data) |
 | `MAX_BOOK_MB` | `60` | Largest single book upload |
 | `TRANSFER_HOURS` | `24` | How long a book waits for the device that asked for it before it is deleted |
@@ -35,12 +34,15 @@ The Web Push (VAPID) key pair is generated on first start and kept in the databa
 ## API
 
 `POST /auth/register|login|logout`, `GET /me`, `GET|PUT /sync/state` (versioned, `409` on conflict),
-`GET /books`, `PUT|GET|DELETE /books/:uid` (`?keep=1` stores it as a backup), `GET|PUT /transfers`, `POST /books/:uid/received`, `GET /vapid`, `POST /push/subscribe|unsubscribe|done`,
+`GET /books`, `PUT|GET|DELETE /books/:uid` (`?keep=1` keeps it, otherwise it is a short-lived transfer copy), `GET|PUT /transfers`, `POST /books/:uid/received`, `GET /vapid`, `POST /push/subscribe|unsubscribe|done`,
 `GET /health`.
 
-## Books: relay, not storage
+## Books
 
-By default the server only **relays** a book between a user's own devices. A new device asks for the books it lacks; the device that has the file uploads it the next time it syncs; the copy is deleted as soon as the asking device has downloaded it, or after `TRANSFER_HOURS` if nobody does. A user can switch on "Sunucuda yedekle" for a book, which keeps its copy permanently (counted against the quota).
+Every book a user has is kept on the server (gzip, counted against `QUOTA_MB`), so a new device gets the whole
+library as soon as it signs in. A user can switch this off per book ("Sunucuda sakla" in the reader's Aa menu);
+such a book is then only **relayed**: a device that lacks it asks for it, the device that has the file uploads it
+on its next sync, and the copy is deleted as soon as the asking device has it, or after `TRANSFER_HOURS`.
 
 ## Notes
 
